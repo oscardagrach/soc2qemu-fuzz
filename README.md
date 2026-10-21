@@ -3,9 +3,10 @@
 Full-system fuzzing for SoCs ported with [soc2qemu](https://github.com/oscardagrach/soc2qemu),
 built on [LibAFL](https://github.com/AFLplusplus/LibAFL)'s libafl_qemu (0.16.1).
 
-**Status: early.** What works: Cortex-M firmware, fuzz input written to a RAM buffer
-("buffer mode") or returned by a peripheral's registers ("MMIO mode"), crash deduplication and
-triage. Not yet: Cortex-A, crash minimization. See [DESIGN.md](DESIGN.md) for the plan.
+**Status: early.** What works: Cortex-M firmware, bare-metal or RTOS (tested on a Zephyr
+shell on a soc2qemu nRF52840 port), fuzz input written to a RAM buffer ("buffer mode") or
+returned by peripheral registers ("MMIO mode"), crash deduplication and triage. Not yet:
+Cortex-A, crash minimization. See [DESIGN.md](DESIGN.md) for the plan.
 
 ## Requirements
 - A soc2qemu port started on the libafl base (`scripts/new-soc.sh <soc> --base libafl`),
@@ -19,7 +20,8 @@ triage. Not yet: Cortex-A, crash minimization. See [DESIGN.md](DESIGN.md) for th
 ## Use
 ```
 ./gen.py <soc2qemu>/socs/<soc>/fuzz/profile.yaml --elf firmware.elf     # -> harnesses/<soc>-<elf>/
-./gen.py ... --mmio [PERIPHERAL|ADDR:SIZE]                                # MMIO mode instead
+./gen.py ... --mmio [PERIPHERAL|ADDR:SIZE]                                # MMIO mode: a whole peripheral
+./gen.py ... --mmio-regs uart0+0x108:ready,uart0+0x518:data1              # MMIO mode: chosen registers
 ./fuzz.sh build harnesses/<soc>-<elf>     # first build compiles QEMU from the port tree (~1 min)
 ./fuzz.sh run   harnesses/<soc>-<elf> [seconds]
 target/<tree>-<arch>/release/soc2qemu-fuzz harnesses/<soc>-<elf>/harness.toml --replay <input>
@@ -31,29 +33,37 @@ Environment: `CORES` (LibAFL core list, default `1`, e.g. `0-7`) and `BROKER_POR
 
 `gen.py` takes the snapshot point, end point, input buffer and crash handlers from the
 profile's `targets`, from `--start/--end/--input/--crash`, or from conventional symbol names
-(`main`, `fuzz_end`/`BREAKPOINT`, `FUZZ_INPUT`, `fault_handler`/`HardFault_Handler`).
+(`main`, `fuzz_end`/`BREAKPOINT`, `FUZZ_INPUT`, `fault_handler`/`HardFault_Handler`, and
+Zephyr's `z_arm_hard_fault`/`k_sys_fatal_error_handler`).
 Crashes are deduplicated while fuzzing: `harnesses/<name>/crashes/` gets the first input for
 each crash signature. On Cortex-M the signature is the faulting PC from the exception frame
-plus the fault status register (CFSR); elsewhere it's the PC where execution stopped.
-MMIO mode (`--mmio`) feeds the input through one peripheral instead of a RAM buffer: every
-read the firmware makes from that peripheral's registers returns the next input bytes, and
-writes are ignored. `--mmio` alone picks the peripheral of the profile's top polled input
-candidate (the register the firmware was stuck polling during bring-up). The run ends cleanly
-when the firmware reads past the end of the input. This uses a small QEMU device,
+plus the fault status register (CFSR), including faults in RTOS threads (frame on the process
+stack); elsewhere it's the PC where execution stopped.
+MMIO mode feeds the input through peripheral registers instead of a RAM buffer, and a run ends
+cleanly when the input runs out (no end point needed). `--mmio` takes over a whole peripheral:
+every read returns the next input bytes and writes are ignored; alone, it picks the peripheral
+of the profile's top polled input candidate (the register the firmware was stuck polling
+during bring-up). `--mmio-regs` takes over single registers, each with a role, and leaves the
+rest of the peripheral to the board's model, e.g. for a polled UART receiver that should keep
+transmitting: `data` (next input bytes), `data1` (one byte per read) and `ready` (1 while input
+remains; then 0 for two more reads, so the firmware gets to act on what it received, and the
+run ends at the next one). This uses a small QEMU device,
 `qemu/soc2qemu-fuzz-mmio.c`, which `fuzz.sh build` copies into the port's QEMU tree
 (`hw/misc/`, plus one line in `hw/misc/meson.build`), so the port's worktree shows those two
 changes. The device also needs 64 KB of unused physical address space for its input window
 (`--mmio-buf`, default `0xf0000000`); `gen.py` and QEMU both refuse an address that's in use.
 
-`--replay` shows one input's signature; `--triage <dir>` groups any directory of crashing
+`--replay` shows one input's signature (with `SERIAL=<file>` in the environment, the first serial
+port is written to that file); `--triage <dir>` groups any directory of crashing
 inputs by signature and copies the smallest of each to `crashes-unique/`.
 
 ## Self-test
 `./selftest.sh [path/to/soc2qemu] [seconds]` fuzzes two targets on soc2qemu's
 `selftest-m3-libafl` port (mps2-an385): `targets/selftest-m3-buffer` in buffer mode and
-`targets/selftest-m3-mmio` in MMIO mode (input through the i2s registers it polls). It finds
+`targets/selftest-m3-mmio` in MMIO mode (input through the i2s registers it polls, as `ready`
+and `data1`). It finds
 soc2qemu next to this repo (`../soc2qemu` or `../qemu`) unless you pass a path, and runs each
-mode for 180 s (buffer) or 360 s (MMIO) by default (`MODES=mmio` runs one); the first run also clones and builds QEMU.
+mode for 180 s by default (`MODES=mmio` runs one); the first run also clones and builds QEMU.
 Each target has two planted bugs with different fault types; a mode passes when each is saved
 exactly once and `--triage` agrees. Timing varies from run to run, so a short run can miss one
 bug.

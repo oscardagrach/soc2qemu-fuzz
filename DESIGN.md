@@ -4,7 +4,7 @@ Fuzz firmware on SoCs ported with [soc2qemu](https://github.com/oscardagrach/soc
 libafl_qemu in full-system mode. soc2qemu does the port; this project turns a port plus its
 `fuzz/profile.yaml` into a running fuzzer.
 
-Status: milestones 1 and 2 done; the rest is a sketch. Facts about LibAFL below were checked against LibAFL 0.16.1 (and `main`) on 2026-10-18;
+Status: milestones 1, 2 and the Cortex-M half of 3 done; the rest is a sketch. Facts about LibAFL below were checked against LibAFL 0.16.1 (and `main`) on 2026-10-18;
 everything marked **open** is unverified.
 
 ## Inputs
@@ -64,10 +64,21 @@ features):
    milestone 1. Both are found through the i2s registers at ~7.3k exec/s on one core, but
    more slowly than in buffer mode: of 6 runs, 3 found both in 34-118 s and 3 missed one
    within 120-180 s (buffer mode: 3 of 3 within 25-50 s). Status polls and command bytes
-   share one input stream, so mutations that change the poll count move the command; see
-   Next. The self-test gives MMIO mode 360 s. soc2qemu's fixture itself has no bug after the
+   share one input stream, so mutations that change the poll count move the command. Fixed in
+   milestone 3 by register roles: with i2s status as `ready` and data as `data1`, both bugs in
+   16-77 s over 4 runs, and the self-test uses that. soc2qemu's fixture itself has no bug after the
    poll, so a target of our own is used again.
 3. A real Cortex-M port, then a Cortex-A port (`aarch64` feature).
+   **Cortex-M done (2026-10-20).** nRF52840 (no upstream QEMU model), ported by soc2qemu's
+   `soc-port` workflow from the Zephyr build's DTS, Nordic's MDK (SVD, headers), nrfx and the
+   Zephyr drivers: 32 agents, ~21 min, shell prompt reached after the devices phase (2 new
+   models, clock/power and RTC; UART reused from nrf51). Firmware: Zephyr v4.3.0
+   `shell_module` with the legacy register UART and the polled shell backend. Harness: snapshot
+   at `uart_nrfx_poll_in`, input via UART0 RXDRDY (ready) + RXD (data1). In 120 s on one core:
+   ~720 exec/s, 1270 edges, 3 unique crashes, all from `devmem` (arbitrary memory access by
+   design): `sys_read8`, `sys_read32` PRECISERR and `sys_write8` DACCVIOL, with real PCs from
+   the shell thread's process stack. The port and firmware build are local (not in either
+   repo); the steps are in this entry.
 
 ## Implementation notes (milestone 1)
 
@@ -84,8 +95,8 @@ features):
 - Crash dedup: the harness writes a signature hash to a `ValueObserver`, and the objective is
   `(Crash or Timeout) and NewHashFeedback`, so only unseen signatures are saved. Cortex-M
   signature = stacked PC (exception frame at SP+24, read through the CPU so the System Control
-  Space is visible) + CFSR. Faults taken on PSP only get the CFSR, because libafl_qemu 0.16.1
-  doesn't expose PSP. The seen-set lives in each client's state, so with several cores each
+  Space is visible) + CFSR. Faults taken on PSP only got the CFSR at first, because libafl_qemu 0.16.1
+  doesn't expose PSP (fixed in milestone 3). The seen-set lives in each client's state, so with several cores each
   client saves its own first copy. Fast snapshot restore resets CFSR between inputs.
   `--triage` applies the same signature by replay.
 
@@ -110,11 +121,36 @@ features):
   its environment variables change.
 - The device file is MIT, which is compatible with QEMU's GPL-2.0, so it can be built into QEMU.
 
+## Implementation notes (milestone 3, Cortex-M)
+
+- Whole-peripheral MMIO mode doesn't fit a UART: the polled driver reads RXDRDY twice and RXD
+  once per character (12 input bytes for 1 useful one), and the overlay swallows the TX side.
+  So the device also takes `regs=ADDR:ROLE,...` with per-register roles (`data`, `data1`,
+  `ready`), each a 4-byte overlay; other registers stay with the board's model.
+- `ready` can't end the run at the first "no data" read: Zephyr's polled backend drains the
+  receiver in a timer callback and only then wakes the shell thread, so the run ended before
+  any command ran (every input "ok" in ~35 ms, including fault-inducing ones). After the input
+  runs out, `ready` returns 0 for `ready-grace` (default 2) more reads, counted in the window
+  header's spare word, then ends the run.
+- PSP: the device file also exports `soc2qemu_fuzz_reg_index(cpu, name)`, which looks the
+  register up with QEMU's `gdb_get_register_list`; libafl_qemu's `read_reg` accepts any gdb
+  register number. The harness declares it `extern "C"`; it links because the device is built
+  into every tree `fuzz.sh` builds.
+- Crash points are fault vector entries (`z_arm_hard_fault` for Zephyr), where LR still holds
+  EXC_RETURN; deeper handlers like `z_arm_fault` have lost it.
+- soc2qemu side: on the libafl base (QEMU 10.2), machines need `DEFINE_MACHINE_ARM`; plain
+  `DEFINE_MACHINE` builds but isn't listed by `qemu-system-aarch64` (now in soc2qemu's
+  conventions). Shell input candidates don't come from soc2qemu's profile here, because they
+  are only collected from unimplemented-device accesses and UART0 is a real model; the
+  registers were picked from the driver's disassembly.
+
 ## Next
 
-- Cortex-A signatures (ELR/ESR) with the Cortex-A milestone; PSP for Cortex-M RTOS faults.
-- MMIO mode: per-register streams (today all registers of the peripheral share one stream, so
-  status polls eat input bytes meant for data registers), and more than one peripheral.
+- Cortex-A signatures (ELR/ESR) with the Cortex-A milestone.
+- Input candidates for registers of real models (e.g. UART RX) in soc2qemu's profile, so
+  `--mmio-regs` doesn't need picking by hand. A dictionary of shell command names.
+- MMIO mode: more than one input stream (today all overlaid registers share one), e.g. for
+  firmware that reads several peripherals.
 - Crash minimization (saved inputs are whatever the mutator produced, e.g. 59-72 bytes for a
   4-byte trigger).
 

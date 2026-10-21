@@ -9,7 +9,7 @@
     ./gen.py <profile.yaml> --elf <firmware.elf> [-o harnesses/<name>]
              [--start SYM|ADDR] [--end SYM|ADDR] [--input SYM|ADDR] [--input-len N]
              [--crash SYM|ADDR ...] [--timeout-ms N]
-             [--mmio [PERIPHERAL|ADDR:SIZE]] [--mmio-buf ADDR]
+             [--mmio [PERIPHERAL|ADDR:SIZE]] [--mmio-regs REG:ROLE,...] [--mmio-buf ADDR]
 
 Writes <out>/harness.toml (read by the fuzzer at runtime), <out>/corpus/seed, and
 <out>/dummy.qcow2 (scratch drive QEMU needs for snapshots, created with the kit's qemu-img).
@@ -17,7 +17,12 @@ Writes <out>/harness.toml (read by the fuzzer at runtime), <out>/corpus/seed, an
 Input delivery is buffer mode (input written to RAM at --input) unless --mmio is given. MMIO
 mode puts the soc2qemu-fuzz-mmio device over one peripheral so its register reads return the
 input: --mmio alone picks the peripheral of the profile's top polled input candidate.
---mmio-buf is where the device's input window goes (default 0xf0000000; it must be unmapped).
+--mmio-regs overlays single registers instead, each with a role (see
+qemu/soc2qemu-fuzz-mmio.c): REG is ADDR or PERIPHERAL+OFFSET, ROLE is data, data1 (one byte
+per read) or ready (1 while input remains), e.g. uart0+0x108:ready,uart0+0x518:data1 for a
+polled UART receiver; registers not listed stay with the board's model. In MMIO mode the end
+point is optional: running out of input ends a run. --mmio-buf is where the device's input
+window goes (default 0xf0000000; it must be unmapped).
 
 Values come from, in order: command line, profile `targets`, conventional symbol names
 (start: main; end: fuzz_end, BREAKPOINT; input: FUZZ_INPUT; crash: fault_handler,
@@ -38,7 +43,9 @@ DEFAULTS = {
     "start": ["main"],
     "end": ["fuzz_end", "BREAKPOINT"],
     "input": ["FUZZ_INPUT"],
-    "crash": ["fault_handler", "HardFault_Handler"],
+    # Bare-metal names, then Zephyr (z_arm_hard_fault is the vector entry for every Cortex-M
+    # fault; k_sys_fatal_error_handler catches software fatal errors such as asserts).
+    "crash": ["fault_handler", "HardFault_Handler", "z_arm_hard_fault", "k_sys_fatal_error_handler"],
 }
 
 
@@ -100,6 +107,24 @@ def mmio_window(prof, spec: str):
     die(f"no peripheral {spec!r} in the profile's mmio list")
 
 
+def mmio_regs(prof, spec: str):
+    """--mmio-regs value -> [(addr, role)]; REG is ADDR or PERIPHERAL+OFFSET."""
+    bases = {r["name"]: int(str(r["base"]), 0) for r in prof.get("mmio") or []}
+    out = []
+    for item in spec.split(","):
+        reg, _, role = item.partition(":")
+        if role not in ("data", "data1", "ready"):
+            die(f"--mmio-regs {item!r}: role must be data, data1 or ready")
+        if "+" in reg:
+            name, off = reg.split("+", 1)
+            if name not in bases:
+                die(f"--mmio-regs {item!r}: no peripheral {name!r} in the profile's mmio list")
+            out.append((bases[name] + int(off, 0), role))
+        else:
+            out.append((int(reg, 0), role))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("profile", type=Path)
@@ -112,6 +137,7 @@ def main():
     ap.add_argument("--crash", action="append")
     ap.add_argument("--timeout-ms", type=int, default=1000)
     ap.add_argument("--mmio", nargs="?", const="", default=None)
+    ap.add_argument("--mmio-regs")
     ap.add_argument("--mmio-buf", default="0xf0000000")
     a = ap.parse_args()
 
@@ -129,21 +155,26 @@ def main():
     syms = Symbols(a.elf.resolve())
     t = prof.get("targets") or {}
     start, start_sym = resolve(a.start or t.get("start_pc"), syms, "start")
-    end, end_sym = resolve(a.end or t.get("end_pc"), syms, "end")
     mmio = None if a.mmio is None else mmio_window(prof, a.mmio)
-    if mmio:
+    regs = mmio_regs(prof, a.mmio_regs) if a.mmio_regs else None
+    end_spec = a.end or t.get("end_pc")
+    if (mmio or regs) and (end_spec == "none" or (not end_spec and not any(n in syms.syms for n in DEFAULTS["end"]))):
+        end, end_sym = 0, "none"
+    else:
+        end, end_sym = resolve(end_spec, syms, "end")
+    if mmio or regs:
         inp, inp_sym = None, None
     else:
         inp, inp_sym = resolve(a.input or t.get("input_buffer"), syms, "input")
     crash_specs = a.crash or t.get("crash_pcs") or []
     crashes = []
-    for c in crash_specs or DEFAULTS["crash"]:
+    for c in crash_specs or [d for d in DEFAULTS["crash"] if d in syms.syms] or DEFAULTS["crash"][:1]:
         try:
             crashes.append(resolve(c, syms, "crash")[0])
         except SystemExit:
             if crash_specs:
                 raise
-    input_len = a.input_len or t.get("input_max_len") or (syms.size(inp_sym) if inp_sym else 0) or (256 if mmio else 0)
+    input_len = a.input_len or t.get("input_max_len") or (syms.size(inp_sym) if inp_sym else 0) or (256 if mmio or regs else 0)
     if not input_len:
         die("input length unknown: pass --input-len")
 
@@ -174,7 +205,7 @@ def main():
         i += 1
     if any("${" in x for x in extra):
         die(f"profile args still contain kit variables: {extra}")
-    if mmio:
+    if mmio or regs:
         buf = int(a.mmio_buf, 0)
         buf_size = 0x10000
         if input_len > buf_size - 16:
@@ -183,8 +214,13 @@ def main():
             b, n = int(str(r["base"]), 0), int(str(r["size"]), 0)
             if buf < b + n and b < buf + buf_size:
                 die(f"--mmio-buf {buf:#x} overlaps {r['name']}; pick an unused address")
-        extra += ["-device", f"soc2qemu-fuzz-mmio,addr={mmio[1]:#x},size={mmio[2]:#x},"
-                  f"buf={buf:#x},buf-size={buf_size:#x}"]
+        dev = [f"buf={buf:#x}", f"buf-size={buf_size:#x}"]
+        if mmio:
+            dev += [f"addr={mmio[1]:#x}", f"size={mmio[2]:#x}"]
+        if regs:
+            # QEMU option syntax: a literal comma inside a value is written twice.
+            dev.append("regs=" + ",,".join(f"{r:#x}:{role}" for r, role in regs))
+        extra += ["-device", "soc2qemu-fuzz-mmio," + ",".join(dev)]
 
     qemu_args = [f"qemu-system-{arch}", "-machine", q["machine"], "-kernel", str(syms.path),
                  "-monitor", "null", "-serial", "null", "-nographic", "-snapshot", "-S",
@@ -198,8 +234,10 @@ def main():
     def toml_list(xs):
         return "[" + ", ".join(q_(x) if isinstance(x, str) else hex(x) for x in xs) + "]"
 
-    if mmio:
-        delivery = f'mode = "mmio"\nmmio_buf = {hex(buf)}  # soc2qemu-fuzz-mmio window; device over {mmio[0]} {mmio[1]:#x}+{mmio[2]:#x}'
+    if mmio or regs:
+        what = ", ".join(([f"{mmio[0]} {mmio[1]:#x}+{mmio[2]:#x}"] if mmio else [])
+                         + [f"{r:#x}:{role}" for r, role in regs or []])
+        delivery = f'mode = "mmio"\nmmio_buf = {hex(buf)}  # soc2qemu-fuzz-mmio window; device over {what}'
     else:
         delivery = f'mode = "buffer"\ninput = {hex(inp)}  # {inp_sym or "address"}'
 
@@ -214,7 +252,7 @@ qemu_args = {toml_list(qemu_args)}
 
 [target]
 start = {hex(start)}        # {start_sym or 'address'}: snapshot point
-end = {hex(end)}          # {end_sym or 'address'}: input fully processed
+end = {hex(end)}          # {end_sym or 'address'}: input fully processed (0: none)
 crashes = {toml_list(crashes)}
 {delivery}
 input_max_len = {input_len}
@@ -222,7 +260,7 @@ timeout_ms = {a.timeout_ms}
 """)
     print(f"{out}/harness.toml: {arch}, machine {q['machine']}, start {hex(start)}, end {hex(end)}, "
           f"crashes {[hex(c) for c in crashes]}, "
-          + (f"mmio {mmio[0]} {mmio[1]:#x}+{mmio[2]:#x}" if mmio else f"input {hex(inp)}") + f" ({input_len} bytes)")
+          + ("mmio" if mmio or regs else f"input {hex(inp)}") + f" ({input_len} bytes)")
 
 
 if __name__ == "__main__":

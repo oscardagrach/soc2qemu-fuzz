@@ -2,28 +2,46 @@
 /*
  * soc2qemu-fuzz MMIO input device, for QEMU trees based on qemu-libafl-bridge.
  *
- * Overlays a peripheral's MMIO window (addr, size) and answers every read in it with the
- * next bytes of the current fuzz input, little-endian. Writes are ignored. The input lives
+ * Answers firmware reads of peripheral registers with the current fuzz input. The input lives
  * in a small RAM window at `buf`, which the harness fills with write_phys_mem before each
  * run:
  *
- *   +0  magic  'S2QF' (0x46513253); anything else = disarmed, reads return 0
+ *   +0  magic  'S2QF' (0x46513253); anything else = disarmed
  *   +4  len    input length in bytes
  *   +8  pos    bytes consumed so far (the harness writes 0, the device advances it)
+ *   +12 idle   ready reads answered 0 since the input ran out (the harness writes 0)
  *   +16 data
  *
+ * What it overlays, either or both:
+ *   addr, size  a whole window; every read consumes `size of the access` bytes (little-endian)
+ *   regs        individual 4-byte registers with a role, "ADDR:ROLE,ADDR:ROLE,...":
+ *                 data   consumes the access size, like the window
+ *                 data1  consumes one byte, zero-extended (a UART RX data register)
+ *                 ready  reads 1 while input remains (an "RX ready" event/status bit), then 0
+ *                        for `ready-grace` more reads, so the firmware gets to act on what
+ *                        it received before the run ends
+ *               Registers not listed stay with the board's own model, so a UART can keep
+ *               transmitting while its receive side is fuzzed.
+ * Writes to overlaid registers are ignored.
+ *
  * Keeping the cursor in RAM makes the device stateless, so snapshots don't need to know
- * about it. A read past the end of the input asks libafl_qemu for a synchronous exit
- * (QemuExitReason::SyncExit), which the harness treats as a clean end of the run. Before the
- * harness arms it (boot up to the snapshot point), reads return 0 like an unimplemented
- * device.
+ * about it. Running out of input (a data read past the end, or a ready read with nothing
+ * left and no grace reads left) asks libafl_qemu for a synchronous exit (QemuExitReason::SyncExit), which the harness
+ * treats as a clean end of the run. Before the harness arms it (boot up to the snapshot
+ * point), data reads return 0 and ready reads 0, as if no input were pending.
  *
  *   -device soc2qemu-fuzz-mmio,addr=0x40024000,size=0x400,buf=0xf0000000
+ *   -device soc2qemu-fuzz-mmio,regs=0x40002108:ready,0x40002518:data1,buf=0xf0000000
+ *     (QEMU option syntax needs the commas inside regs doubled: regs=A:ready,,B:data1)
+ *
+ * Also exports soc2qemu_fuzz_reg_index() for the harness: the gdb register number of a named
+ * register (e.g. Cortex-M "psp"), which libafl_qemu's register enums don't cover.
  *
  * Installed into the port's QEMU tree by soc2qemu-fuzz's fuzz.sh; not part of QEMU.
  */
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
+#include "qemu/cutils.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
@@ -31,6 +49,7 @@
 #include "system/address-spaces.h"
 #include "system/memory.h"
 #include "hw/core/cpu.h"
+#include "exec/gdbstub.h"
 #include "libafl/exit.h"
 
 #define TYPE_SOC2QEMU_FUZZ_MMIO "soc2qemu-fuzz-mmio"
@@ -38,23 +57,47 @@ OBJECT_DECLARE_SIMPLE_TYPE(Soc2qemuFuzzMmioState, SOC2QEMU_FUZZ_MMIO)
 
 #define FUZZ_MAGIC 0x46513253u /* "S2QF" */
 #define HDR_SIZE 16
+#define MAX_REGS 32
+
+typedef enum { ROLE_DATA, ROLE_DATA1, ROLE_READY } FuzzRole;
+
+typedef struct {
+    Soc2qemuFuzzMmioState *s;
+    MemoryRegion mr;
+    FuzzRole role;
+} FuzzReg;
 
 struct Soc2qemuFuzzMmioState {
     DeviceState parent_obj;
 
-    MemoryRegion iomem;
     MemoryRegion buf_ram;
+    FuzzReg window;
+    FuzzReg regs[MAX_REGS];
+    unsigned nregs;
+
     uint64_t addr;
     uint64_t size;
+    char *regs_spec;
     uint64_t buf;
     uint64_t buf_size;
+    uint32_t ready_grace;
 };
+
+/* Out of input: end the run. Only returns when there's no CPU to stop. */
+static void fuzz_mmio_exhausted(void)
+{
+    if (current_cpu) {
+        /* Unwinds to libafl_qemu's run loop. */
+        libafl_exit_request_custom_insn(current_cpu, 0, LIBAFL_CUSTOM_INSN_UNDEFINED);
+    }
+}
 
 static uint64_t fuzz_mmio_read(void *opaque, hwaddr offset, unsigned size)
 {
-    Soc2qemuFuzzMmioState *s = opaque;
+    FuzzReg *r = opaque;
+    Soc2qemuFuzzMmioState *s = r->s;
     uint8_t *ram = memory_region_get_ram_ptr(&s->buf_ram);
-    uint32_t len, pos;
+    uint32_t len, pos, n;
     uint64_t value = 0;
 
     if (ldl_le_p(ram) != FUZZ_MAGIC) {
@@ -62,17 +105,33 @@ static uint64_t fuzz_mmio_read(void *opaque, hwaddr offset, unsigned size)
     }
     len = MIN(ldl_le_p(ram + 4), s->buf_size - HDR_SIZE);
     pos = ldl_le_p(ram + 8);
-    if (pos + size > len) {
-        if (current_cpu) {
-            /* Does not return: unwinds to libafl_qemu's run loop. */
-            libafl_exit_request_custom_insn(current_cpu, 0, LIBAFL_CUSTOM_INSN_UNDEFINED);
+    if (r->role == ROLE_READY) {
+        uint32_t idle = ldl_le_p(ram + 12);
+
+        if (pos < len) {
+            return 1;
         }
+        /*
+         * A polling driver drains the receiver until it reads "not ready", then hands the data
+         * on (e.g. to a shell thread). Ending the run at that first read would cut the firmware
+         * off before it processes anything.
+         */
+        if (idle < s->ready_grace) {
+            stl_le_p(ram + 12, idle + 1);
+            return 0;
+        }
+        fuzz_mmio_exhausted();
         return 0;
     }
-    for (unsigned i = 0; i < size; i++) {
+    n = r->role == ROLE_DATA1 ? 1 : size;
+    if (pos + n > len) {
+        fuzz_mmio_exhausted();
+        return 0;
+    }
+    for (unsigned i = 0; i < n; i++) {
         value |= (uint64_t)ram[HDR_SIZE + pos + i] << (8 * i);
     }
-    stl_le_p(ram + 8, pos + size);
+    stl_le_p(ram + 8, pos + n);
     return value;
 }
 
@@ -90,13 +149,65 @@ static const MemoryRegionOps fuzz_mmio_ops = {
     .impl.max_access_size = 8,
 };
 
+static void fuzz_mmio_map(Soc2qemuFuzzMmioState *s, FuzzReg *r, FuzzRole role,
+                          hwaddr addr, uint64_t size)
+{
+    r->s = s;
+    r->role = role;
+    memory_region_init_io(&r->mr, OBJECT(s), &fuzz_mmio_ops, r, TYPE_SOC2QEMU_FUZZ_MMIO, size);
+    /*
+     * Ending a run unwinds out of fuzz_mmio_read, so the region's re-entrancy guard would stay
+     * engaged and block every later access. The device does no DMA, so it can't re-enter.
+     */
+    r->mr.disable_reentrancy_guard = true;
+    /* Above the unimplemented-device stub (-1000) and the board's own model (0). */
+    memory_region_add_subregion_overlap(get_system_memory(), addr, &r->mr, 10);
+}
+
+/* "ADDR:ROLE,..." -> s->regs. */
+static bool fuzz_mmio_parse_regs(Soc2qemuFuzzMmioState *s, Error **errp)
+{
+    g_auto(GStrv) items = g_strsplit(s->regs_spec, ",", -1);
+
+    for (char **it = items; *it; it++) {
+        g_auto(GStrv) f = g_strsplit(*it, ":", 2);
+        uint64_t addr;
+        FuzzRole role;
+
+        if (!f[0] || !f[1] || qemu_strtou64(f[0], NULL, 0, &addr)) {
+            error_setg(errp, "regs: bad entry '%s' (want ADDR:ROLE)", *it);
+            return false;
+        }
+        if (!strcmp(f[1], "data")) {
+            role = ROLE_DATA;
+        } else if (!strcmp(f[1], "data1")) {
+            role = ROLE_DATA1;
+        } else if (!strcmp(f[1], "ready")) {
+            role = ROLE_READY;
+        } else {
+            error_setg(errp, "regs: unknown role '%s' (data, data1, ready)", f[1]);
+            return false;
+        }
+        if (s->nregs == MAX_REGS) {
+            error_setg(errp, "regs: more than %d registers", MAX_REGS);
+            return false;
+        }
+        fuzz_mmio_map(s, &s->regs[s->nregs++], role, addr, 4);
+    }
+    return true;
+}
+
 static void fuzz_mmio_realize(DeviceState *dev, Error **errp)
 {
     Soc2qemuFuzzMmioState *s = SOC2QEMU_FUZZ_MMIO(dev);
     MemoryRegionSection sec;
 
-    if (!s->size || s->buf_size <= HDR_SIZE) {
-        error_setg(errp, "size and buf-size must be set (buf-size > %d)", HDR_SIZE);
+    if (!s->size && !s->regs_spec) {
+        error_setg(errp, "set addr and size, or regs");
+        return;
+    }
+    if (s->buf_size <= HDR_SIZE) {
+        error_setg(errp, "buf-size must be larger than %d", HDR_SIZE);
         return;
     }
     /* The input window must not shadow anything the machine maps there. */
@@ -107,28 +218,27 @@ static void fuzz_mmio_realize(DeviceState *dev, Error **errp)
         memory_region_unref(sec.mr);
         return;
     }
-
-    memory_region_init_io(&s->iomem, OBJECT(dev), &fuzz_mmio_ops, s,
-                          TYPE_SOC2QEMU_FUZZ_MMIO, s->size);
-    /*
-     * Ending a run unwinds out of fuzz_mmio_read, so the region's re-entrancy guard would stay
-     * engaged and block every later access. The device does no DMA, so it can't re-enter.
-     */
-    s->iomem.disable_reentrancy_guard = true;
     if (!memory_region_init_ram(&s->buf_ram, OBJECT(dev), TYPE_SOC2QEMU_FUZZ_MMIO ".buf",
                                 s->buf_size, errp)) {
         return;
     }
-    /* Above the unimplemented-device stub (-1000) and the board's own model (0). */
-    memory_region_add_subregion_overlap(get_system_memory(), s->addr, &s->iomem, 10);
     memory_region_add_subregion(get_system_memory(), s->buf, &s->buf_ram);
+
+    if (s->size) {
+        fuzz_mmio_map(s, &s->window, ROLE_DATA, s->addr, s->size);
+    }
+    if (s->regs_spec) {
+        fuzz_mmio_parse_regs(s, errp);
+    }
 }
 
 static const Property fuzz_mmio_props[] = {
     DEFINE_PROP_UINT64("addr", Soc2qemuFuzzMmioState, addr, 0),
     DEFINE_PROP_UINT64("size", Soc2qemuFuzzMmioState, size, 0),
+    DEFINE_PROP_STRING("regs", Soc2qemuFuzzMmioState, regs_spec),
     DEFINE_PROP_UINT64("buf", Soc2qemuFuzzMmioState, buf, 0),
     DEFINE_PROP_UINT64("buf-size", Soc2qemuFuzzMmioState, buf_size, 0x10000),
+    DEFINE_PROP_UINT32("ready-grace", Soc2qemuFuzzMmioState, ready_grace, 2),
 };
 
 static void fuzz_mmio_class_init(ObjectClass *klass, const void *data)
@@ -154,3 +264,23 @@ static void fuzz_mmio_register_types(void)
 }
 
 type_init(fuzz_mmio_register_types)
+
+/* For the harness: gdb register number of `name` on CPU `cpu_index`, or -1. */
+int soc2qemu_fuzz_reg_index(int cpu_index, const char *name);
+int soc2qemu_fuzz_reg_index(int cpu_index, const char *name)
+{
+    CPUState *cpu = qemu_get_cpu(cpu_index);
+    g_autoptr(GArray) regs = NULL;
+
+    if (!cpu) {
+        return -1;
+    }
+    regs = gdb_get_register_list(cpu);
+    for (guint i = 0; i < regs->len; i++) {
+        GDBRegDesc *d = &g_array_index(regs, GDBRegDesc, i);
+        if (d->name && !strcmp(d->name, name)) {
+            return d->gdb_reg;
+        }
+    }
+    return -1;
+}

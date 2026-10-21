@@ -66,6 +66,8 @@ struct Harness {
 #[derive(Deserialize)]
 struct Target {
     start: u64,
+    /// 0: no end point (MMIO mode runs end when the input runs out).
+    #[serde(default)]
     end: u64,
     crashes: Vec<u64>,
     /// "buffer" (default) or "mmio".
@@ -103,6 +105,19 @@ unsafe fn deliver(qemu: Qemu, t: &Target, input: &[u8]) {
 /// Cortex-M Configurable Fault Status Register (UFSR:BFSR:MMFSR).
 const CFSR: GuestAddr = 0xE000_ED28;
 
+unsafe extern "C" {
+    /// From qemu/soc2qemu-fuzz-mmio.c (installed into every tree fuzz.sh builds): gdb register
+    /// number of a named register, or -1. libafl_qemu's `Regs` has no Cortex-M PSP.
+    fn soc2qemu_fuzz_reg_index(cpu_index: i32, name: *const core::ffi::c_char) -> i32;
+}
+
+/// gdb register number of Cortex-M PSP on CPU 0, looked up once.
+fn psp_reg() -> Option<i32> {
+    static PSP: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    let n = *PSP.get_or_init(|| unsafe { soc2qemu_fuzz_reg_index(0, c"psp".as_ptr()) });
+    (n >= 0).then_some(n)
+}
+
 /// Hash of the last crash's signature, read by the dedup observer. Only the fuzzing client's
 /// single thread touches it.
 static mut CRASH_SIG: u64 = 0;
@@ -114,8 +129,7 @@ enum Signature {
     Ok,
     /// Cortex-M fault: faulting PC from the exception frame on the main stack, plus CFSR.
     MFault { pc: GuestAddr, cfsr: u32 },
-    /// Cortex-M fault taken on the process stack; libafl_qemu doesn't expose PSP, so only the
-    /// fault type is known.
+    /// Cortex-M fault taken on the process stack whose frame couldn't be read (no PSP).
     MFaultPsp { cfsr: u32 },
     /// Any other stop (crash breakpoint without fault info, unexpected breakpoint, timeout).
     Stop { kind: &'static str, pc: GuestAddr },
@@ -166,19 +180,24 @@ fn classify(qemu: Qemu, h: &Harness, end: GuestAddr, crash_pcs: &[GuestAddr]) ->
     };
     let reg = |r: Regs| cpu.read_reg(r).map(|v| v as GuestAddr).unwrap_or(0);
     let pc = reg(Regs::Pc);
-    if pc == end {
+    if end != 0 && pc == end {
         return Signature::Ok;
     }
     if h.profile == "m" && crash_pcs.contains(&pc) {
         let mut word = [0u8; 4];
         let cfsr = cpu.read_mem(CFSR, &mut word).map(|_| u32::from_le_bytes(word)).unwrap_or(0);
         let exc_return = reg(Regs::Lr);
-        // EXC_RETURN bit 2 set: the frame was pushed on PSP.
-        if exc_return & 0xffff_ff00 == 0xffff_ff00 && exc_return & 0x4 != 0 {
-            return Signature::MFaultPsp { cfsr };
-        }
+        // EXC_RETURN bit 2 set: the frame was pushed on PSP (RTOS threads), else on MSP (= SP
+        // in the handler). Only valid at the vector entry, where LR still holds EXC_RETURN.
+        let sp = if exc_return & 0xffff_ff00 == 0xffff_ff00 && exc_return & 0x4 != 0 {
+            match psp_reg().and_then(|n| cpu.read_reg(n).ok()) {
+                Some(psp) => psp as GuestAddr,
+                None => return Signature::MFaultPsp { cfsr },
+            }
+        } else {
+            reg(Regs::Sp)
+        };
         // Basic and extended frames both keep the return address at SP + 24.
-        let sp = reg(Regs::Sp);
         if cpu.read_mem(sp + 24, &mut word).is_ok() {
             return Signature::MFault { pc: u32::from_le_bytes(word) as GuestAddr, cfsr };
         }
@@ -219,6 +238,18 @@ pub fn main() {
     fuzz(&h, &harness_dir);
 }
 
+/// QEMU arguments for replay/triage: with SERIAL=<file> in the environment, the first serial
+/// port goes to that file instead of nowhere, to see what the firmware printed.
+fn replay_args(args: &[String]) -> Vec<String> {
+    let mut out = args.to_vec();
+    if let Ok(path) = env::var("SERIAL") {
+        if let Some(i) = out.iter().position(|a| a == "-serial") {
+            out[i + 1] = format!("file:{path}");
+        }
+    }
+    out
+}
+
 /// One QEMU instance stopped at the snapshot point, for replay and triage.
 struct Runner<'h> {
     h: &'h Harness,
@@ -232,7 +263,7 @@ impl<'h> Runner<'h> {
         // No fuzzer here, so nothing infers the input/state types; no modules or state needed.
         let emulator: Emulator<(), NopCommandManager, NopEmulatorDriver, (), BytesInput, (), NopSnapshotManager> =
             Emulator::empty()
-                .qemu_parameters(h.qemu_args.clone())
+                .qemu_parameters(replay_args(&h.qemu_args))
                 .modules(tuple_list!())
                 .build()
                 .expect("start QEMU");
@@ -246,7 +277,9 @@ impl<'h> Runner<'h> {
             }
             qemu.remove_breakpoint(start);
         }
-        qemu.set_breakpoint(h.target.end as GuestAddr);
+        if h.target.end != 0 {
+            qemu.set_breakpoint(h.target.end as GuestAddr);
+        }
         for &pc in &h.target.crashes {
             qemu.set_breakpoint(pc as GuestAddr);
         }
@@ -353,7 +386,9 @@ fn fuzz(h: &Harness, harness_dir: &PathBuf) {
         }
         qemu.remove_breakpoint(start);
 
-        qemu.set_breakpoint(end);
+        if end != 0 {
+            qemu.set_breakpoint(end);
+        }
         for &pc in &crash_pcs {
             qemu.set_breakpoint(pc);
         }

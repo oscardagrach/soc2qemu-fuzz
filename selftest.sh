@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: MIT
 # Acceptance check on soc2qemu's selftest-m3-libafl port, once per input mode: buffer
 # (targets/selftest-m3-buffer) and mmio (targets/selftest-m3-mmio, input through the
-# soc2qemu-fuzz-mmio device over i2s). In each, both planted bugs ("SOC!" UNDEFINSTR, "BAD!"
+# soc2qemu-fuzz-mmio device: i2s status register as `ready`, data register as `data1`). In each, both planted bugs ("SOC!" UNDEFINSTR, "BAD!"
 # INVSTATE) must be found, deduplicated to exactly one saved crash each, and confirmed by
 # --triage; nothing else may be reported.
-#   ./selftest.sh [path/to/soc2qemu] [seconds per mode]   (default: ../soc2qemu or ../qemu;
-#                                                          180 s buffer, 360 s mmio)
+#   ./selftest.sh [path/to/soc2qemu] [seconds per mode]   (default: ../soc2qemu or ../qemu, 180 s)
 #   MODES="mmio" ./selftest.sh ...                         (default: "buffer mmio")
 set -euo pipefail
 root="$(cd "$(dirname "$0")" && pwd)"
@@ -35,10 +34,7 @@ bin="$root/target/selftest-m3-libafl-arm/release/soc2qemu-fuzz"
 fail=0
 check() {  # <mode> <gen.py args...>
   local mode="$1"; shift
-  # MMIO mode is slower on this target: status polls and command bytes share one input stream,
-  # so mutations that change the poll count shift the command. Measured: both bugs in 34-118 s
-  # in 3 of 6 runs, one bug missed in the others at 120-180 s.
-  local secs="${secs_arg:-$([[ $mode == mmio ]] && echo 360 || echo 180)}"
+  local secs="${secs_arg:-180}"
   local h="$root/harnesses/selftest-$mode"
   make -s -C "$root/targets/selftest-m3-$mode"
   "$root/gen.py" "$profile" --elf "$root/targets/selftest-m3-$mode/target.elf" -o "$h" "$@" >/dev/null
@@ -63,7 +59,7 @@ check() {  # <mode> <gen.py args...>
 for mode in ${MODES:-buffer mmio}; do
   case "$mode" in
     buffer) check buffer ;;
-    mmio) check mmio --mmio i2s ;;
+    mmio) check mmio --mmio-regs i2s+0x4:ready,i2s+0x8:data1 ;;
     *) echo "unknown mode $mode" >&2; exit 2 ;;
   esac
 done
