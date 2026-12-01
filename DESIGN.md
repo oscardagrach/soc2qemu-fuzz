@@ -4,7 +4,7 @@ Fuzz firmware on SoCs ported with [soc2qemu](https://github.com/oscardagrach/soc
 libafl_qemu in full-system mode. soc2qemu does the port; this project turns a port plus its
 `fuzz/profile.yaml` into a running fuzzer.
 
-Status: milestones 1, 2 and the Cortex-M half of 3 done; the rest is a sketch. Facts about LibAFL below were checked against LibAFL 0.16.1 (and `main`) on 2026-10-18;
+Status: milestones 1, 2 and the Cortex-M half of 3 done; 4 (RISC-V) planned; the rest is a sketch. Facts about LibAFL below were checked against LibAFL 0.16.1 (and `main`) on 2026-10-18;
 everything marked **open** is unverified.
 
 ## Inputs
@@ -79,6 +79,29 @@ features):
    design): `sys_read8`, `sys_read32` PRECISERR and `sys_write8` DACCVIOL, with real PCs from
    the shell thread's process stack. The port and firmware build are local (not in either
    repo); the steps are in this entry.
+
+4. RISC-V, fuzzer side first (planned 2026-11-30). soc2qemu ports RISC-V since 2026-11-30
+   (`--arch riscv32|riscv64`; first port RP2350/Hazard3 on upstream QEMU 11.1). Checked
+   locally: libafl_qemu 0.16.1 has `riscv32`/`riscv64` features (systemmode bindings include
+   `RISCVCPU`/`CPURISCVState`; `Regs` has `Pc`, `Sp`, `Ra`, `A0`-`A7`, no CSRs), and the pinned
+   qemu-libafl-bridge (QEMU 10.2) has `hw/riscv/sifive_e.c`. Steps:
+   a. `fuzzer/Cargo.toml`: features `riscv32`, `riscv64`. `main.rs`: gate the Cortex-M
+      signature (`Regs::Lr`, CFSR at 0xE000ED28) to Arm builds so RISC-V compiles.
+   b. RISC-V signature: at a crash breakpoint, `mepc` + `mcause` (+ `mtval`), read through
+      `soc2qemu_fuzz_reg_index` by gdb CSR name. Unverified: that QEMU 10.2's
+      `gdb_get_register_list` includes the generated CSR feature; fallback is reading
+      `CPURISCVState` fields through the bindings.
+   c. `gen.py`: `EM_RISCV` -> `riscv32`/`riscv64` (ELF class); crash symbols for RISC-V
+      (bare metal `trap_handler`; Zephyr `z_riscv_fatal_error`, `k_sys_fatal_error_handler`.
+      Not `_isr_wrapper`, which also takes every interrupt). `--mmio-buf` default 0xf0000000
+      is unmapped on `sifive_e` and RP2350.
+   d. Self-test on `sifive_e`: soc2qemu's `selftest-rv32` workspace re-created on
+      `--base libafl` (never built on that base yet), a `targets/selftest-rv32-buffer` with
+      the same two planted bugs (illegal instruction -> mcause 2, misaligned/unmapped access ->
+      mcause 4-7), built with clang `--target=riscv32 -march=rv32imac` like soc2qemu's
+      `tests/fixture-rv32`. Pass = both found, one crash each, triage agrees.
+   e. Then a real port: RP2350 on `--base libafl`. Its Hazard3 CPU model was written against
+      QEMU 11.1's `target/riscv`; carrying it to 10.2 is the unknown-size part.
 
 ## Implementation notes (milestone 1)
 
