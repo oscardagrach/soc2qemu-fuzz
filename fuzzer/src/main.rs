@@ -9,6 +9,7 @@
 //!   of input ends the run cleanly (SyncExit).
 //! Crashes are deduplicated by signature (see `Signature`): only the first input per
 //! signature is saved. Cortex-M: stacked PC + CFSR. RISC-V: mepc + mcause.
+//! An optional `dict` (AFL format) feeds LibAFL's token mutations.
 //!
 //!     soc2qemu-fuzz <harness.toml>                      fuzz
 //!     soc2qemu-fuzz <harness.toml> --replay <input>     run one input, report how it stopped
@@ -19,7 +20,14 @@
 //! Fuzzing loop adapted from LibAFL's `fuzzers/full_system/qemu_baremetal/src/fuzzer_low_level.rs`
 //! (LibAFL 0.16.1, Apache-2.0 OR MIT; used under MIT, see NOTICE).
 use core::time::Duration;
-use std::{collections::BTreeMap, env, fs, path::PathBuf, process};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    path::PathBuf,
+    process,
+    sync::mpsc::{self, RecvTimeoutError},
+    thread,
+};
 
 use libafl::{
     corpus::{Corpus, InMemoryCorpus, OnDiskCorpus},
@@ -30,12 +38,16 @@ use libafl::{
     fuzzer::{Fuzzer, StdFuzzer},
     inputs::{BytesInput, HasTargetBytes},
     monitors::MultiMonitor,
-    mutators::{havoc_mutations::havoc_mutations, scheduled::HavocScheduledMutator},
+    mutators::{
+        havoc_mutations::havoc_mutations,
+        scheduled::{tokens_mutations, HavocScheduledMutator},
+        Tokens,
+    },
     observers::{CanTrack, HitcountsMapObserver, TimeObserver, ValueObserver, VariableMapObserver},
     schedulers::{IndexesLenTimeMinimizerScheduler, QueueScheduler},
     stages::StdMutationalStage,
     state::{HasCorpus, StdState},
-    Error,
+    Error, HasMetadata,
 };
 use libafl_bolts::{
     core_affinity::Cores,
@@ -43,12 +55,13 @@ use libafl_bolts::{
     ownedref::{OwnedMutSlice, OwnedRef},
     rands::StdRand,
     shmem::{ShMemProvider, StdShMemProvider},
-    tuples::tuple_list,
+    tuples::{tuple_list, Merge},
 };
 use libafl_qemu::{
     command::NopCommandManager, executor::QemuExecutor, modules::edges::StdEdgeCoverageModuleBuilder,
     Emulator, FastSnapshotPtr, GuestAddr, GuestPhysAddr, NopEmulatorDriver, NopSnapshotManager, Qemu,
     QemuExitError, QemuExitReason, QemuShutdownCause, Regs,
+    sys::libafl_exit_request_timeout,
 };
 use libafl_targets::{edges_map_mut_ptr, EDGES_MAP_DEFAULT_SIZE, MAX_EDGES_FOUND};
 use serde::Deserialize;
@@ -61,6 +74,9 @@ struct Harness {
     #[cfg_attr(not(feature = "arm"), allow(dead_code))]
     profile: String,
     qemu_args: Vec<String>,
+    /// AFL-format dictionary for the token mutations (gen.py writes dict.txt).
+    #[serde(default)]
+    dict: Option<String>,
     target: Target,
 }
 
@@ -145,8 +161,12 @@ enum Signature {
     /// reached with different addresses stays one signature.
     #[cfg_attr(not(any(feature = "riscv32", feature = "riscv64")), allow(dead_code))]
     Trap { pc: GuestAddr, cause: u64 },
-    /// Any other stop (crash breakpoint without fault info, unexpected breakpoint, timeout).
+    /// Any other stop (crash breakpoint without fault info, unexpected breakpoint, QEMU exit).
     Stop { kind: &'static str, pc: GuestAddr },
+    /// No end, crash or end of input within timeout_ms: a hang, or firmware that stopped
+    /// reading input (e.g. a shell command waiting for a terminal reply). One signature for
+    /// all of them, since where a wall-clock timeout lands is arbitrary.
+    Timeout,
 }
 
 impl Signature {
@@ -157,6 +177,7 @@ impl Signature {
             Signature::MFaultPsp { cfsr } => format!("fault pc=? (process stack) cfsr={cfsr:#010x} ({})", cfsr_names(*cfsr)),
             Signature::Trap { pc, cause } => format!("trap pc={pc:#x} mcause={cause:#x} ({})", mcause_name(*cause)),
             Signature::Stop { kind, pc } => format!("{kind} pc={pc:#x}"),
+            Signature::Timeout => "timeout".into(),
         }
     }
 
@@ -173,6 +194,7 @@ impl Signature {
             Signature::MFaultPsp { cfsr } => format!("psp-cfsr{cfsr:x}"),
             Signature::Trap { pc, cause } => format!("pc{pc:x}-mcause{cause:x}"),
             Signature::Stop { kind, pc } => format!("{kind}-pc{pc:x}"),
+            Signature::Timeout => "timeout".into(),
             Signature::Ok => "ok".into(),
         }
     }
@@ -348,10 +370,22 @@ impl<'h> Runner<'h> {
         let crash_pcs: Vec<GuestAddr> = t.crashes.iter().map(|&a| a as GuestAddr).collect();
         unsafe {
             deliver(self.qemu, t, input);
+            // Same timeout as fuzzing. The fuzzer's executor requests it from a signal handler;
+            // here a watchdog thread does (it only sets a flag and wakes QEMU's main loop).
+            let (done, wait) = mpsc::channel::<()>();
+            let limit = Duration::from_millis(t.timeout_ms);
+            let watchdog = thread::spawn(move || {
+                if wait.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+                    libafl_exit_request_timeout();
+                }
+            });
             let exit = self.qemu.run();
+            let _ = done.send(());
+            let _ = watchdog.join();
             let sig = match &exit {
                 Ok(QemuExitReason::Breakpoint(_)) => classify(self.qemu, self.h, t.end as GuestAddr, &crash_pcs),
                 Ok(QemuExitReason::SyncExit) => Signature::Ok,
+                Ok(QemuExitReason::Timeout) => Signature::Timeout,
                 _ => Signature::Stop { kind: "exit", pc: 0 },
             };
             self.qemu.restore_fast_snapshot(self.snap);
@@ -375,13 +409,21 @@ fn triage(h: &Harness, dir: &PathBuf, out: &PathBuf) {
         groups.entry(sig).or_default().push((data.len(), f));
     }
     fs::create_dir_all(out).expect("create output dir");
-    let crashing = groups.keys().filter(|s| **s != Signature::Ok).count();
+    let crashing = groups.keys().filter(|s| !matches!(s, Signature::Ok | Signature::Timeout)).count();
     println!("{crashing} unique crash signature(s):");
     for (sig, mut inputs) in groups {
         inputs.sort();
         let (len, best) = &inputs[0];
         if sig == Signature::Ok {
             println!("  {:>4} input(s) no longer crash", inputs.len());
+            continue;
+        }
+        if sig == Signature::Timeout {
+            // Not counted as a crash: hangs and firmware that stopped reading input look alike.
+            let name = format!("timeout-{}", best.file_name().unwrap().to_string_lossy());
+            fs::copy(best, out.join(&name)).expect("copy input");
+            println!("  {:>4} input(s) time out (a hang, or input left unread)  smallest {len} bytes -> {}",
+                     inputs.len(), out.join(&name).display());
             continue;
         }
         let name = format!("{}-{}", sig.short(), best.file_name().unwrap().to_string_lossy());
@@ -459,10 +501,7 @@ fn fuzz(h: &Harness, harness_dir: &PathBuf) {
                         Ok(QemuExitReason::Breakpoint(_)) => classify(qemu, h, end, &crash_pcs),
                         // soc2qemu-fuzz-mmio ran out of input: the firmware consumed all of it.
                         Ok(QemuExitReason::SyncExit) => Signature::Ok,
-                        Ok(QemuExitReason::Timeout) => {
-                            let pc = qemu.cpu_from_index(0).and_then(|c| c.read_reg(Regs::Pc).ok()).map_or(0, |v| v as GuestAddr);
-                            Signature::Stop { kind: "timeout", pc }
-                        }
+                        Ok(QemuExitReason::Timeout) => Signature::Timeout,
                         Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(signal))) => {
                             // The fuzzer is being stopped; don't let this input count as a crash.
                             signal.handle();
@@ -476,7 +515,7 @@ fn fuzz(h: &Harness, harness_dir: &PathBuf) {
 
                     match sig {
                         Signature::Ok => ExitKind::Ok,
-                        Signature::Stop { kind: "timeout", .. } => {
+                        Signature::Timeout => {
                             CRASH_SIG = sig.hash();
                             ExitKind::Timeout
                         }
@@ -535,7 +574,13 @@ fn fuzz(h: &Harness, harness_dir: &PathBuf) {
             println!("Imported {} inputs from disk.", state.corpus().count());
         }
 
-        let mutator = HavocScheduledMutator::new(havoc_mutations());
+        if let Some(dict) = &h.dict {
+            if !state.has_metadata::<Tokens>() {
+                state.add_metadata(Tokens::from_file(dict).expect("read dict"));
+            }
+        }
+        // Token mutations skip themselves when there is no dictionary.
+        let mutator = HavocScheduledMutator::new(havoc_mutations().merge(tokens_mutations()));
         let mut stages = tuple_list!(StdMutationalStage::new(mutator));
         // Returns Err(ShuttingDown) on Ctrl-C/SIGINT; the launcher handles it.
         fuzzer.fuzz_loop(&mut stages, &mut executor, &mut state, &mut mgr)?;

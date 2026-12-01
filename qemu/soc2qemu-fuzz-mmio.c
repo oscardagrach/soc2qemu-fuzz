@@ -24,6 +24,8 @@
  *                 empty  the inverse, for "RX FIFO empty" status registers: reads 0 while
  *                        input remains, then 1 (grace and end of run as for ready);
  *                        `empty=V` reads V instead of 1, e.g. empty=0x10 for PL011 FR.RXFE
+ *                 rxdata=V  data and empty flag in one register (SiFive RXFIFO): one byte per
+ *                        read while input remains, then V, with grace and end of run as for empty
  *               With `grace-us` set, the grace is that much virtual time after the input runs
  *               out instead of `ready-grace` reads. Needed when the status register is also
  *               polled for TX (PL011 FR has RXFE and TXFF): every echoed character would use
@@ -36,7 +38,7 @@
  * about it. Running out of input (a data read past the end, or a ready read with nothing
  * left and no grace reads left) asks libafl_qemu for a synchronous exit (QemuExitReason::SyncExit), which the harness
  * treats as a clean end of the run. Before the harness arms it (boot up to the snapshot
- * point), data reads return 0, ready reads 0 and empty reads its value, as if no input were
+ * point), data reads return 0, ready reads 0, empty and rxdata read their value, as if no input were
  * pending.
  *
  *   -device soc2qemu-fuzz-mmio,addr=0x40024000,size=0x400,buf=0xf0000000
@@ -69,7 +71,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Soc2qemuFuzzMmioState, SOC2QEMU_FUZZ_MMIO)
 #define HDR_SIZE 16
 #define MAX_REGS 32
 
-typedef enum { ROLE_DATA, ROLE_DATA1, ROLE_READY, ROLE_EMPTY } FuzzRole;
+typedef enum { ROLE_DATA, ROLE_DATA1, ROLE_READY, ROLE_EMPTY, ROLE_RXDATA } FuzzRole;
 
 typedef struct {
     Soc2qemuFuzzMmioState *s;
@@ -113,14 +115,18 @@ static uint64_t fuzz_mmio_read(void *opaque, hwaddr offset, unsigned size)
     uint64_t value = 0;
 
     if (ldl_le_p(ram) != FUZZ_MAGIC) {
-        return r->role == ROLE_EMPTY ? r->value : 0;
+        return r->role == ROLE_EMPTY || r->role == ROLE_RXDATA ? r->value : 0;
     }
     len = MIN(ldl_le_p(ram + 4), s->buf_size - HDR_SIZE);
     pos = ldl_le_p(ram + 8);
-    if (r->role == ROLE_READY || r->role == ROLE_EMPTY) {
+    if (r->role == ROLE_READY || r->role == ROLE_EMPTY || r->role == ROLE_RXDATA) {
         uint32_t idle = ldl_le_p(ram + 12);
-        uint32_t none = r->role == ROLE_EMPTY ? r->value : 0;
+        uint32_t none = r->role == ROLE_READY ? 0 : r->value;
 
+        if (pos < len && r->role == ROLE_RXDATA) {
+            stl_le_p(ram + 8, pos + 1);
+            return ram[HDR_SIZE + pos];
+        }
         if (pos < len) {
             return r->role == ROLE_READY ? r->value : 0;
         }
@@ -216,8 +222,11 @@ static bool fuzz_mmio_parse_regs(Soc2qemuFuzzMmioState *s, Error **errp)
             role = ROLE_READY;
         } else if (!strcmp(rv[0], "empty")) {
             role = ROLE_EMPTY;
+        } else if (!strcmp(rv[0], "rxdata") && rv[1]) {
+            role = ROLE_RXDATA;
         } else {
-            error_setg(errp, "regs: unknown role '%s' (data, data1, ready[=V], empty[=V])", f[1]);
+            error_setg(errp, "regs: unknown role '%s' (data, data1, ready[=V], empty[=V], rxdata=V)",
+                       f[1]);
             return false;
         }
         if (s->nregs == MAX_REGS) {

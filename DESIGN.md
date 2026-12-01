@@ -4,7 +4,8 @@ Fuzz firmware on SoCs ported with [soc2qemu](https://github.com/oscardagrach/soc
 libafl_qemu in full-system mode. soc2qemu does the port; this project turns a port plus its
 `fuzz/profile.yaml` into a running fuzzer.
 
-Status: milestones 1, 2, the Cortex-M half of 3 and 4 (RISC-V) done; the rest is a sketch. Facts about LibAFL below were checked against LibAFL 0.16.1 (and `main`) on 2026-10-18;
+Status: milestones 1, 2, the Cortex-M half of 3 and 4 (RISC-V) done, plus input registers
+from the profile and a shell dictionary; the rest is a sketch. Facts about LibAFL below were checked against LibAFL 0.16.1 (and `main`) on 2026-10-18;
 everything marked **open** is unverified.
 
 ## Inputs
@@ -13,6 +14,7 @@ everything marked **open** is unverified.
   `qemu-libafl-bridge` at the commit libafl_qemu pins (`LIBAFL_QEMU_GIT_REV`, QEMU 10.2.0 today).
 - `socs/<soc>/fuzz/profile.yaml` (schema `soc2qemu-fuzz-profile/1`): QEMU tree and boot
   arguments, address map, `input_candidates` (MMIO reads no model answered; `polled` ones
+  first), `input_registers` (receive registers of modelled UARTs with their roles; console
   first), `snapshot_candidates` (milestones reached, hot PCs), `baseline_log_messages`, and
   `targets` (start/end PC, input buffer), which firmware analysis fills in.
 - The firmware image(s) and, when available, symbols.
@@ -200,11 +202,40 @@ features):
   2201 edges, 1 unique crash, `devmem` reading unmapped memory (`mepc=0x20004ef8`, mcause 5),
   the same trap as typing `devmem 0xe0000000` at the shell.
 
+## Implementation notes (input registers, dictionary; 2026-12-01)
+
+- soc2qemu's profile has `input_registers`: per enabled peripheral whose QEMU model is in its
+  `reference/input-regs.yaml` (or whose spec entry has `fuzz_input`), the receive registers
+  with soc2qemu-fuzz roles and a `tx_polls_status` flag. `gen.py --mmio-regs [PERIPHERAL]`
+  uses them, with `--grace-us 30000` when the flag is set. For RP2350 (PL011) and nRF52840
+  (nrf51 UART) this gives the same harness as the registers picked by hand before.
+- New role `rxdata=V` for the SiFive UART, where RXFIFO is data plus an empty flag (bit 31).
+  Self-test `rv32-uart`: `targets/selftest-rv32-uart` drains RXFIFO and acts on the command
+  when it reads empty, so a bug is only reached through the grace. Both bugs in 120 s.
+- Dictionary: `gen.py` reads a Zephyr shell's command tree from the ELF (`shell_root_cmds_area`
+  -> `struct shell_static_entry` {syntax, help, subcmd, handler, args}; subcommand sets either
+  through a union in rodata or as a null marker entry in `shell_subcmds_area` followed by the
+  set) and writes `dict.txt`; the fuzzer adds `tokens_mutations()` to havoc and loads the file
+  as `Tokens`. RP2350 shell (75 names), zero seed, 300 s on one core each: with the
+  dictionary 11 saved inputs, without none. Edges were about the same (2358 and 2407).
+- Of those 11, 10 were timeouts from commands that stop reading input (`resize`,
+  `shell_uart_release`), each saved as "unique" because a timeout's signature held the PC
+  where it stopped, and `--triage` hung on them (replay had no timeout). Now all timeouts
+  are one signature, `--replay`/`--triage` stop an input after `timeout_ms` (a watchdog thread
+  calls `libafl_exit_request_timeout`, as the executor's timer signal does), and triage lists
+  timeouts apart from crashes.
+- The 11th, a jump to `0xaaaaaaaa` (Zephyr's stack fill), doesn't reproduce alone: it
+  showed up only on a second run of the input right after a timed-out run, and not every
+  time. Likely cause: a fast snapshot restore doesn't rewind QEMU's virtual clock, and the
+  RP2350 SIO machine timer is `base + (virtual now - latch time)`, so every run starts later
+  in virtual time than the last, by a lot after a timeout. Not fixed; see below.
+
 ## Next
 
 - Cortex-A signatures (ELR/ESR) with the Cortex-A milestone.
-- Input candidates for registers of real models (e.g. UART RX) in soc2qemu's profile, so
-  `--mmio-regs` doesn't need picking by hand. A dictionary of shell command names.
+- Runs that depend on earlier runs: virtual time (`QEMU_CLOCK_VIRTUAL`, icount) keeps going
+  across snapshot restores, so timer models see time jump. Rewind it on restore, or give
+  each run the same starting time.
 - MMIO mode: more than one input stream (today all overlaid registers share one), e.g. for
   firmware that reads several peripherals.
 - Crash minimization (saved inputs are whatever the mutator produced, e.g. 59-72 bytes for a

@@ -9,8 +9,8 @@
     ./gen.py <profile.yaml> --elf <firmware.elf> [-o harnesses/<name>]
              [--start SYM|ADDR] [--end SYM|ADDR] [--input SYM|ADDR] [--input-len N]
              [--crash SYM|ADDR ...] [--timeout-ms N]
-             [--mmio [PERIPHERAL|ADDR:SIZE]] [--mmio-regs REG:ROLE,...] [--mmio-buf ADDR]
-             [--grace-us N]
+             [--mmio [PERIPHERAL|ADDR:SIZE]] [--mmio-regs [PERIPHERAL|REG:ROLE,...]] [--mmio-buf ADDR]
+             [--grace-us N] [--dict FILE ...] [--no-shell-dict]
 
 Writes <out>/harness.toml (read by the fuzzer at runtime), <out>/corpus/seed, and
 <out>/dummy.qcow2 (scratch drive QEMU needs for snapshots, created with the kit's qemu-img).
@@ -19,15 +19,23 @@ Input delivery is buffer mode (input written to RAM at --input) unless --mmio is
 mode puts the soc2qemu-fuzz-mmio device over one peripheral so its register reads return the
 input: --mmio alone picks the peripheral of the profile's top polled input candidate.
 --mmio-regs overlays single registers instead, each with a role (see
-qemu/soc2qemu-fuzz-mmio.c): REG is ADDR or PERIPHERAL+OFFSET, ROLE is data, data1 (one byte
-per read), ready (1 while input remains) or empty (0 while input remains, 1 after); ready=V
-and empty=V read V instead of 1. E.g. uart0+0x108:ready,uart0+0x518:data1 for a polled nRF
-UART receiver, uart0+0x18:empty=0x10,uart0+0x0:data1 for a PL011 (FR.RXFE, DR); registers
-not listed stay with the board's model. In MMIO mode the end point is optional: running out
-of input ends a run. A ready/empty register keeps answering "no data" for 2 more reads after
-the input runs out, or for --grace-us of virtual time (use it when TX polls the same status
-register, as on a PL011). --mmio-buf is where the device's input
+qemu/soc2qemu-fuzz-mmio.c). Alone or with a peripheral name, it takes them from the profile's
+input_registers (receive registers soc2qemu knows for the UART model; alone: the console).
+Or name them: REG is ADDR or PERIPHERAL+OFFSET, ROLE is data, data1 (one byte per read),
+ready (1 while input remains), empty (0 while input remains, 1 after) or rxdata=V (one byte
+per read, then V); ready=V and empty=V read V instead of 1. E.g.
+uart0+0x108:ready,uart0+0x518:data1 for a polled nRF UART receiver,
+uart0+0x18:empty=0x10,uart0+0x0:data1 for a PL011 (FR.RXFE, DR); registers not listed stay
+with the board's model. In MMIO mode the end point is optional: running out of input ends a
+run. A ready/empty/rxdata register keeps answering "no data" for 2 more reads after the input
+runs out, or for --grace-us of virtual time (use it when TX polls the same status register,
+as on a PL011; registers from the profile default to 30000 there, --grace-us 0 turns it off).
+--mmio-buf is where the device's input
 window goes (default 0xf0000000; it must be unmapped).
+
+--dict adds an AFL-format dictionary (`"token"` lines) for the fuzzer's token mutations. When
+the ELF has a Zephyr shell, its command and subcommand names are added too (--no-shell-dict
+turns that off). The result is <out>/dict.txt.
 
 Values come from, in order: command line, profile `targets`, conventional symbol names
 (start: main; end: fuzz_end, BREAKPOINT; input: FUZZ_INPUT; crash: fault_handler,
@@ -45,6 +53,9 @@ import yaml
 from elftools.elf.elffile import ELFFile
 
 ROOT = Path(__file__).resolve().parent
+# Grace for --mmio-regs from the profile when TX polls the receive status register: 3 rounds of
+# Zephyr's 10 ms polled-UART timer (RP2350 PL011 shell; see DESIGN.md).
+DEFAULT_GRACE_US = 30000
 DEFAULTS = {
     "start": ["main"],
     "end": ["fuzz_end", "BREAKPOINT"],
@@ -87,6 +98,67 @@ class Symbols:
         return self.syms[name][1]
 
 
+SHELL_WORD = re.compile(rb"[A-Za-z_][A-Za-z0-9_.-]{0,31}")
+
+
+def zephyr_shell_words(path: Path) -> list[str]:
+    """Command and subcommand names of a Zephyr shell, from the ELF's shell sections.
+
+    shell_root_cmds_area holds pointers to `struct shell_static_entry` {syntax, help, subcmd,
+    handler, args}: 5 words. subcmd points either to a union in rodata whose one member points
+    to a null-terminated entry array (SHELL_STATIC_SUBCMD_SET_CREATE), or to a null marker entry
+    in shell_subcmds_area that the set's entries follow (SHELL_SUBCMD_SET_CREATE). Subcommands
+    in shell_dynamic_subcmds_area are produced at run time and skipped."""
+    with open(path, "rb") as f:
+        elf = ELFFile(f)
+        root = elf.get_section_by_name("shell_root_cmds_area")
+        if root is None:
+            return []
+        w = elf.elfclass // 8
+        secs = [(s["sh_addr"], s.data()) for s in elf.iter_sections()
+                if s["sh_flags"] & 2 and s["sh_type"] == "SHT_PROGBITS"]
+
+        def span(name):
+            s = elf.get_section_by_name(name)
+            return (s["sh_addr"], s["sh_addr"] + s["sh_size"]) if s else (0, 0)
+        sub, dyn = span("shell_subcmds_area"), span("shell_dynamic_subcmds_area")
+
+        def word(a):
+            for b, d in secs:
+                if b <= a and a + w <= b + len(d):
+                    return int.from_bytes(d[a - b:a - b + w], "little")
+            return None
+
+        def cstr(a):
+            for b, d in secs:
+                if a and b <= a < b + len(d):
+                    s = d[a - b:d.find(b"\0", a - b)]
+                    return s.decode() if SHELL_WORD.fullmatch(s) else None
+            return None
+
+        out, seen = [], set()
+
+        def visit(e, depth):
+            if not e or e in seen or depth > 4:
+                return
+            seen.add(e)
+            name = cstr(word(e) or 0)
+            if not name:
+                return
+            out.append(name)
+            sc = word(e + 2 * w)
+            if not sc or dyn[0] <= sc < dyn[1]:
+                return
+            arr = sc + 5 * w if sub[0] <= sc < sub[1] else word(sc)
+            while arr and word(arr):
+                visit(arr, depth + 1)
+                arr += 5 * w
+
+        for i in range(0, root.data_size, w):
+            visit(word(root["sh_addr"] + i), 0)
+        return list(dict.fromkeys(out))
+
+
 def resolve(spec, syms: Symbols, what: str):
     """spec: CLI/profile value (symbol name or int/hex string) or None -> (addr, name)."""
     candidates = [spec] if spec not in (None, "") else DEFAULTS[what]
@@ -117,14 +189,27 @@ def mmio_window(prof, spec: str):
     die(f"no peripheral {spec!r} in the profile's mmio list")
 
 
+ROLE = r"data1?|(ready|empty)(=(0x[0-9a-fA-F]+|[0-9]+))?|rxdata=(0x[0-9a-fA-F]+|[0-9]+)"
+
+
 def mmio_regs(prof, spec: str):
-    """--mmio-regs value -> [(addr, role)]; REG is ADDR or PERIPHERAL+OFFSET."""
+    """--mmio-regs value -> ([(addr, role)], tx_polls_status). REG:ROLE items (REG is ADDR or
+    PERIPHERAL+OFFSET), or a peripheral from the profile's input_registers ('' = the first,
+    which is the console when it has an entry)."""
+    if ":" not in spec:
+        sets = prof.get("input_registers") or []
+        e = next((e for e in sets if not spec or e["peripheral"] == spec), None)
+        if e is None:
+            die(f"--mmio-regs {spec!r}: no such peripheral in the profile's input_registers "
+                f"({[e['peripheral'] for e in sets] or 'none; regenerate the profile with soc2qemu'}); "
+                "pass REG:ROLE,... instead")
+        return [(int(r["address"], 0), r["role"]) for r in e["regs"]], bool(e.get("tx_polls_status"))
     bases = {r["name"]: int(str(r["base"]), 0) for r in prof.get("mmio") or []}
     out = []
     for item in spec.split(","):
         reg, _, role = item.partition(":")
-        if not re.fullmatch(r"data1?|(ready|empty)(=(0x[0-9a-fA-F]+|[0-9]+))?", role):
-            die(f"--mmio-regs {item!r}: role must be data, data1, ready[=V] or empty[=V]")
+        if not re.fullmatch(ROLE, role):
+            die(f"--mmio-regs {item!r}: role must be data, data1, ready[=V], empty[=V] or rxdata=V")
         if "+" in reg:
             name, off = reg.split("+", 1)
             if name not in bases:
@@ -132,7 +217,7 @@ def mmio_regs(prof, spec: str):
             out.append((bases[name] + int(off, 0), role))
         else:
             out.append((int(reg, 0), role))
-    return out
+    return out, False
 
 
 def main():
@@ -147,9 +232,11 @@ def main():
     ap.add_argument("--crash", action="append")
     ap.add_argument("--timeout-ms", type=int, default=1000)
     ap.add_argument("--mmio", nargs="?", const="", default=None)
-    ap.add_argument("--mmio-regs")
+    ap.add_argument("--mmio-regs", nargs="?", const="", default=None)
     ap.add_argument("--mmio-buf", default="0xf0000000")
     ap.add_argument("--grace-us", type=int)
+    ap.add_argument("--dict", action="append", type=Path, default=[])
+    ap.add_argument("--no-shell-dict", action="store_true")
     a = ap.parse_args()
 
     prof = yaml.safe_load(a.profile.read_text())
@@ -167,7 +254,8 @@ def main():
     t = prof.get("targets") or {}
     start, start_sym = resolve(a.start or t.get("start_pc"), syms, "start")
     mmio = None if a.mmio is None else mmio_window(prof, a.mmio)
-    regs = mmio_regs(prof, a.mmio_regs) if a.mmio_regs else None
+    regs, tx_polls = mmio_regs(prof, a.mmio_regs) if a.mmio_regs is not None else (None, False)
+    grace_us = a.grace_us if a.grace_us is not None else (DEFAULT_GRACE_US if tx_polls else 0)
     end_spec = a.end or t.get("end_pc")
     if (mmio or regs) and (end_spec == "none" or (not end_spec and not any(n in syms.syms for n in DEFAULTS["end"]))):
         end, end_sym = 0, "none"
@@ -198,6 +286,18 @@ def main():
     out = (a.out or ROOT / "harnesses" / name).resolve()
     (out / "corpus").mkdir(parents=True, exist_ok=True)
     (out / "corpus" / "seed").write_bytes(b"\0" * min(input_len, 16))
+
+    # Dictionary (AFL format): the given files, then the firmware's Zephyr shell commands.
+    dict_lines = []
+    for d in a.dict:
+        dict_lines += [l for l in d.read_text().splitlines() if l.strip() and not l.lstrip().startswith("#")]
+    words = [] if a.no_shell_dict else zephyr_shell_words(syms.path)
+    dict_lines += [f'"{w}"' for w in words]
+    dict_path = out / "dict.txt"
+    if dict_lines:
+        dict_path.write_text("# Generated by soc2qemu-fuzz gen.py\n" + "\n".join(dict_lines) + "\n")
+    elif dict_path.exists():
+        dict_path.unlink()
 
     qemu_img = next((p for p in (tree / "build-kit" / "qemu-img", tree / "build" / "qemu-img") if p.exists()), None)
     if qemu_img is None:
@@ -238,8 +338,8 @@ def main():
             if buf < b + n and b < buf + buf_size:
                 die(f"--mmio-buf {buf:#x} overlaps {r['name']}; pick an unused address")
         dev = [f"buf={buf:#x}", f"buf-size={buf_size:#x}"]
-        if a.grace_us:
-            dev.append(f"grace-us={a.grace_us}")
+        if grace_us:
+            dev.append(f"grace-us={grace_us}")
         if mmio:
             dev += [f"addr={mmio[1]:#x}", f"size={mmio[2]:#x}"]
         if regs:
@@ -274,6 +374,7 @@ profile = {q_(prof.get('profile') or '')}  # soc2qemu spec profile; "m" enables 
 arch = {q_(arch)}
 qemu_dir = {q_(tree)}
 qemu_args = {toml_list(qemu_args)}
+{f"dict = {q_(dict_path)}  # {len(dict_lines)} tokens" if dict_lines else "# dict: none"}
 
 [target]
 start = {hex(start)}        # {start_sym or 'address'}: snapshot point
@@ -285,7 +386,8 @@ timeout_ms = {a.timeout_ms}
 """)
     print(f"{out}/harness.toml: {arch}, machine {q['machine']}, start {hex(start)}, end {hex(end)}, "
           f"crashes {[hex(c) for c in crashes]}, "
-          + ("mmio" if mmio or regs else f"input {hex(inp)}") + f" ({input_len} bytes)")
+          + ("mmio" if mmio or regs else f"input {hex(inp)}") + f" ({input_len} bytes)"
+          + (f", dict {len(dict_lines)} tokens ({len(words)} shell commands)" if dict_lines else ""))
 
 
 if __name__ == "__main__":

@@ -22,8 +22,10 @@ and triage. Not yet: Cortex-A, crash minimization. See [DESIGN.md](DESIGN.md) fo
 ```
 ./gen.py <soc2qemu>/socs/<soc>/fuzz/profile.yaml --elf firmware.elf     # -> harnesses/<soc>-<elf>/
 ./gen.py ... --mmio [PERIPHERAL|ADDR:SIZE]                                # MMIO mode: a whole peripheral
+./gen.py ... --mmio-regs [uart0]                                          # MMIO mode: a UART's receive registers from the profile
 ./gen.py ... --mmio-regs uart0+0x108:ready,uart0+0x518:data1              # MMIO mode: chosen registers
 ./gen.py ... --mmio-regs uart0+0x18:empty=0x10,uart0+0x0:data1 --grace-us 30000   # PL011 receiver
+./gen.py ... --dict tokens.dict                                           # extra dictionary (AFL format)
 ./fuzz.sh build harnesses/<soc>-<elf>     # first build compiles QEMU from the port tree (~1 min)
 ./fuzz.sh run   harnesses/<soc>-<elf> [seconds]
 target/<tree>-<arch>/release/soc2qemu-fuzz harnesses/<soc>-<elf>/harness.toml --replay <input>
@@ -52,30 +54,46 @@ during bring-up). `--mmio-regs` takes over single registers, each with a role, a
 rest of the peripheral to the board's model, e.g. for a polled UART receiver that should keep
 transmitting: `data` (next input bytes), `data1` (one byte per read), `ready` (1 while input
 remains; then 0 for two more reads, so the firmware gets to act on what it received, and the
-run ends at the next one) and `empty` (the inverse, for "RX FIFO empty" bits). `ready=V` and
-`empty=V` read V instead of 1, e.g. `empty=0x10` for PL011 FR.RXFE. When TX polls the same
-status register (PL011 FR also has TXFF), every echoed character would use up one of the two
-reads, so `--grace-us` makes the grace that much virtual time instead. This uses a small QEMU device,
+run ends at the next one), `empty` (the inverse, for "RX FIFO empty" bits) and `rxdata=V`
+(data and empty flag in one register: one byte per read, then V, e.g. `rxdata=0x80000000` for
+the SiFive UART's RXFIFO). `ready=V` and `empty=V` read V instead of 1, e.g. `empty=0x10` for
+PL011 FR.RXFE. When TX polls the same status register (PL011 FR also has TXFF), every echoed
+character would use up one of the two reads, so `--grace-us` makes the grace that much
+virtual time instead. `--mmio-regs` alone, or with a peripheral name, takes the registers
+and roles from the profile's `input_registers`: soc2qemu knows them for the UART models it
+reuses (its `reference/input-regs.yaml`: PL011, CMSDK, nRF51/52, SiFive, STM32F2/L4, Cadence,
+Exynos, i.MX) and for new models that declare them; alone it picks the boot console. Those
+registers come with a flag for "TX polls the same status register", and then `--grace-us`
+defaults to 30000 (`--grace-us 0` turns it off). This uses a small QEMU device,
 `qemu/soc2qemu-fuzz-mmio.c`, which `fuzz.sh build` copies into the port's QEMU tree
 (`hw/misc/`, plus one line in `hw/misc/meson.build`), so the port's worktree shows those two
 changes. The device also needs 64 KB of unused physical address space for its input window
 (`--mmio-buf`, default `0xf0000000`); `gen.py` and QEMU both refuse an address that's in use.
+
+`gen.py` also writes a dictionary for LibAFL's token mutations (`dict.txt`, AFL format): the
+files given with `--dict`, plus, when the ELF has a Zephyr shell, its command and subcommand
+names, read from the shell's sections (`--no-shell-dict` leaves them out).
 
 The harness runs QEMU with `-icount` (no sleeping, no host clock alignment); it keeps the
 port's own shift from the profile if it has one (RP2350 needs `shift=3`), else `shift=auto`.
 
 `--replay` shows one input's signature (with `SERIAL=<file>` in the environment, the first serial
 port is written to that file); `--triage <dir>` groups any directory of crashing
-inputs by signature and copies the smallest of each to `crashes-unique/`.
+inputs by signature and copies the smallest of each to `crashes-unique/`. Both stop an input
+after the harness's `timeout_ms`, like fuzzing does. Timeouts are saved too, all under one
+signature (`timeout`), and triage lists them apart from crashes: a timeout is a hang, or
+firmware that stopped reading input (on a Zephyr shell, e.g. `resize`, which waits for a
+terminal reply).
 
 ## Self-test
-`./selftest.sh [path/to/soc2qemu] [seconds]` fuzzes three targets: on soc2qemu's
+`./selftest.sh [path/to/soc2qemu] [seconds]` fuzzes four targets: on soc2qemu's
 `selftest-m3-libafl` port (mps2-an385), `targets/selftest-m3-buffer` in buffer mode and
 `targets/selftest-m3-mmio` in MMIO mode (input through the i2s registers it polls, as `ready`
 and `data1`); on `selftest-rv32-libafl` (sifive_e), `targets/selftest-rv32-buffer` in buffer
-mode. It finds
+mode and `targets/selftest-rv32-uart` in MMIO mode (input through UART0's RXFIFO, registers
+from the profile). It finds
 soc2qemu next to this repo (`../soc2qemu` or `../qemu`) unless you pass a path, and runs each
-mode for 180 s by default (`MODES=mmio` runs one; modes: `buffer mmio rv32-buffer`); the
+mode for 180 s by default (`MODES=mmio` runs one; modes: `buffer mmio rv32-buffer rv32-uart`); the
 first run also clones and builds QEMU.
 Each target has two planted bugs with different fault types; a mode passes when each is saved
 exactly once and `--triage` agrees. Timing varies from run to run, so a short run can miss one

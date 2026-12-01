@@ -5,11 +5,13 @@
 #   mmio         selftest-m3-libafl, targets/selftest-m3-mmio (input through the soc2qemu-fuzz-mmio
 #                device: i2s status register as `ready`, data register as `data1`)
 #   rv32-buffer  selftest-rv32-libafl (sifive_e), targets/selftest-rv32-buffer
+#   rv32-uart    selftest-rv32-libafl, targets/selftest-rv32-uart (input through UART0's RXFIFO,
+#                registers and role taken from the profile's input_registers)
 # In each, both planted bugs ("SOC!" and "BAD!": UNDEFINSTR/INVSTATE on Cortex-M, illegal
 # instruction/load access fault on RISC-V) must be found, deduplicated to exactly one saved
 # crash each, and confirmed by --triage; nothing else may be reported.
 #   ./selftest.sh [path/to/soc2qemu] [seconds per mode]   (default: ../soc2qemu or ../qemu, 180 s)
-#   MODES="mmio" ./selftest.sh ...                         (default: "buffer mmio rv32-buffer")
+#   MODES="mmio" ./selftest.sh ...                         (default: all four)
 set -euo pipefail
 root="$(cd "$(dirname "$0")" && pwd)"
 secs_arg="${2:-}"
@@ -63,7 +65,7 @@ check() {  # <mode> <soc> <arch> <target dir> <bug1 regex> <bug2 regex> [gen.py 
 }
 M3_BUGS=("pc=0x.* (UNDEFINSTR)" "pc=0x100 .* (INVSTATE)")
 RV_BUGS=("mcause=0x2 (illegal instruction)" "mcause=0x5 (load access fault)")
-for mode in ${MODES:-buffer mmio rv32-buffer}; do
+for mode in ${MODES:-buffer mmio rv32-buffer rv32-uart}; do
   case "$mode" in
     buffer|mmio) port selftest-m3-libafl arm qemu-system-aarch64 fixture-m3 ;;
     rv32-*) port selftest-rv32-libafl riscv32 qemu-system-riscv32 fixture-rv32 ;;
@@ -72,6 +74,7 @@ for mode in ${MODES:-buffer mmio rv32-buffer}; do
     buffer) check buffer selftest-m3-libafl arm selftest-m3-buffer "${M3_BUGS[@]}" ;;
     mmio) check mmio selftest-m3-libafl arm selftest-m3-mmio "${M3_BUGS[@]}" --mmio-regs i2s+0x4:ready,i2s+0x8:data1 ;;
     rv32-buffer) check rv32-buffer selftest-rv32-libafl riscv32 selftest-rv32-buffer "${RV_BUGS[@]}" ;;
+    rv32-uart) check rv32-uart selftest-rv32-libafl riscv32 selftest-rv32-uart "${RV_BUGS[@]}" --mmio-regs ;;
     *) echo "unknown mode $mode" >&2; exit 2 ;;
   esac
 done
