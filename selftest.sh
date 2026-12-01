@@ -50,7 +50,7 @@ check() {  # <mode> <soc> <arch> <target dir> <bug1 regex> <bug2 regex> [gen.py 
   local n triage ok=1
   n=$(find "$h/crashes" -type f ! -name '.*' 2>/dev/null | wc -l)
   [[ $n -eq 2 ]] || { echo "FAIL [$mode]: expected 2 saved crashes, got $n in ${secs}s (log: $h/selftest.log)"; ok=0; }
-  triage="$("$bin" "$h/harness.toml" --triage "$h/crashes" 2>/dev/null | grep -v '^\[')"
+  triage="$("$bin" "$h/harness.toml" --triage "$h/crashes" 2>/dev/null | grep -v '^\[' || true)"
   echo "$triage" | grep -q "^2 unique crash signature" &&
     echo "$triage" | grep -q "$bug1" && echo "$triage" | grep -q "$bug2" ||
     { echo "FAIL [$mode]: triage:"; echo "$triage"; ok=0; }
