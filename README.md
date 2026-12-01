@@ -4,10 +4,10 @@ Full-system fuzzing for SoCs ported with [soc2qemu](https://github.com/oscardagr
 built on [LibAFL](https://github.com/AFLplusplus/LibAFL)'s libafl_qemu (0.16.1).
 
 **Status: early.** What works: Cortex-M firmware, bare-metal or RTOS (tested on a Zephyr
-shell on a soc2qemu nRF52840 port), RISC-V bare-metal firmware (self-test on `sifive_e`), fuzz
-input written to a RAM buffer ("buffer mode") or returned by peripheral registers ("MMIO
-mode"), crash deduplication and triage. Not yet: a real RISC-V SoC port, Cortex-A, crash
-minimization. See [DESIGN.md](DESIGN.md) for the plan.
+shell on a soc2qemu nRF52840 port), RISC-V firmware, bare-metal or RTOS (self-test on
+`sifive_e`; a Zephyr shell on a soc2qemu RP2350 Hazard3 port), fuzz input written to a RAM
+buffer ("buffer mode") or returned by peripheral registers ("MMIO mode"), crash deduplication
+and triage. Not yet: Cortex-A, crash minimization. See [DESIGN.md](DESIGN.md) for the plan.
 
 ## Requirements
 - A soc2qemu port started on the libafl base (`scripts/new-soc.sh <soc> --base libafl`),
@@ -23,6 +23,7 @@ minimization. See [DESIGN.md](DESIGN.md) for the plan.
 ./gen.py <soc2qemu>/socs/<soc>/fuzz/profile.yaml --elf firmware.elf     # -> harnesses/<soc>-<elf>/
 ./gen.py ... --mmio [PERIPHERAL|ADDR:SIZE]                                # MMIO mode: a whole peripheral
 ./gen.py ... --mmio-regs uart0+0x108:ready,uart0+0x518:data1              # MMIO mode: chosen registers
+./gen.py ... --mmio-regs uart0+0x18:empty=0x10,uart0+0x0:data1 --grace-us 30000   # PL011 receiver
 ./fuzz.sh build harnesses/<soc>-<elf>     # first build compiles QEMU from the port tree (~1 min)
 ./fuzz.sh run   harnesses/<soc>-<elf> [seconds]
 target/<tree>-<arch>/release/soc2qemu-fuzz harnesses/<soc>-<elf>/harness.toml --replay <input>
@@ -49,13 +50,19 @@ every read returns the next input bytes and writes are ignored; alone, it picks 
 of the profile's top polled input candidate (the register the firmware was stuck polling
 during bring-up). `--mmio-regs` takes over single registers, each with a role, and leaves the
 rest of the peripheral to the board's model, e.g. for a polled UART receiver that should keep
-transmitting: `data` (next input bytes), `data1` (one byte per read) and `ready` (1 while input
+transmitting: `data` (next input bytes), `data1` (one byte per read), `ready` (1 while input
 remains; then 0 for two more reads, so the firmware gets to act on what it received, and the
-run ends at the next one). This uses a small QEMU device,
+run ends at the next one) and `empty` (the inverse, for "RX FIFO empty" bits). `ready=V` and
+`empty=V` read V instead of 1, e.g. `empty=0x10` for PL011 FR.RXFE. When TX polls the same
+status register (PL011 FR also has TXFF), every echoed character would use up one of the two
+reads, so `--grace-us` makes the grace that much virtual time instead. This uses a small QEMU device,
 `qemu/soc2qemu-fuzz-mmio.c`, which `fuzz.sh build` copies into the port's QEMU tree
 (`hw/misc/`, plus one line in `hw/misc/meson.build`), so the port's worktree shows those two
 changes. The device also needs 64 KB of unused physical address space for its input window
 (`--mmio-buf`, default `0xf0000000`); `gen.py` and QEMU both refuse an address that's in use.
+
+The harness runs QEMU with `-icount` (no sleeping, no host clock alignment); it keeps the
+port's own shift from the profile if it has one (RP2350 needs `shift=3`), else `shift=auto`.
 
 `--replay` shows one input's signature (with `SERIAL=<file>` in the environment, the first serial
 port is written to that file); `--triage <dir>` groups any directory of crashing

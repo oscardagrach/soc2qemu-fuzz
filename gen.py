@@ -10,6 +10,7 @@
              [--start SYM|ADDR] [--end SYM|ADDR] [--input SYM|ADDR] [--input-len N]
              [--crash SYM|ADDR ...] [--timeout-ms N]
              [--mmio [PERIPHERAL|ADDR:SIZE]] [--mmio-regs REG:ROLE,...] [--mmio-buf ADDR]
+             [--grace-us N]
 
 Writes <out>/harness.toml (read by the fuzzer at runtime), <out>/corpus/seed, and
 <out>/dummy.qcow2 (scratch drive QEMU needs for snapshots, created with the kit's qemu-img).
@@ -19,9 +20,13 @@ mode puts the soc2qemu-fuzz-mmio device over one peripheral so its register read
 input: --mmio alone picks the peripheral of the profile's top polled input candidate.
 --mmio-regs overlays single registers instead, each with a role (see
 qemu/soc2qemu-fuzz-mmio.c): REG is ADDR or PERIPHERAL+OFFSET, ROLE is data, data1 (one byte
-per read) or ready (1 while input remains), e.g. uart0+0x108:ready,uart0+0x518:data1 for a
-polled UART receiver; registers not listed stay with the board's model. In MMIO mode the end
-point is optional: running out of input ends a run. --mmio-buf is where the device's input
+per read), ready (1 while input remains) or empty (0 while input remains, 1 after); ready=V
+and empty=V read V instead of 1. E.g. uart0+0x108:ready,uart0+0x518:data1 for a polled nRF
+UART receiver, uart0+0x18:empty=0x10,uart0+0x0:data1 for a PL011 (FR.RXFE, DR); registers
+not listed stay with the board's model. In MMIO mode the end point is optional: running out
+of input ends a run. A ready/empty register keeps answering "no data" for 2 more reads after
+the input runs out, or for --grace-us of virtual time (use it when TX polls the same status
+register, as on a PL011). --mmio-buf is where the device's input
 window goes (default 0xf0000000; it must be unmapped).
 
 Values come from, in order: command line, profile `targets`, conventional symbol names
@@ -31,6 +36,7 @@ for 32-bit Arm functions so breakpoints land on the instruction.
 """
 import argparse
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -117,8 +123,8 @@ def mmio_regs(prof, spec: str):
     out = []
     for item in spec.split(","):
         reg, _, role = item.partition(":")
-        if role not in ("data", "data1", "ready"):
-            die(f"--mmio-regs {item!r}: role must be data, data1 or ready")
+        if not re.fullmatch(r"data1?|(ready|empty)(=(0x[0-9a-fA-F]+|[0-9]+))?", role):
+            die(f"--mmio-regs {item!r}: role must be data, data1, ready[=V] or empty[=V]")
         if "+" in reg:
             name, off = reg.split("+", 1)
             if name not in bases:
@@ -143,6 +149,7 @@ def main():
     ap.add_argument("--mmio", nargs="?", const="", default=None)
     ap.add_argument("--mmio-regs")
     ap.add_argument("--mmio-buf", default="0xf0000000")
+    ap.add_argument("--grace-us", type=int)
     a = ap.parse_args()
 
     prof = yaml.safe_load(a.profile.read_text())
@@ -202,13 +209,23 @@ def main():
     # Boot args from the profile, minus anything the harness controls itself.
     skip_with_value = {"-kernel", "-serial", "-monitor", "-display", "-qmp", "-d", "-D", "-M", "-machine"}
     extra, args = [], list(q.get("args") or [])
+    # The port's -icount shift stays (a SoC can depend on it, e.g. RP2350 needs shift=3 for its
+    # first timer tick to come late enough); without one, shift=auto. Either way the harness
+    # never sleeps or aligns to the host clock.
+    icount = "shift=auto"
     i = 0
     while i < len(args):
+        if args[i] == "-icount" and i + 1 < len(args):
+            icount = args[i + 1]
+            i += 2
+            continue
         if args[i] in skip_with_value:
             i += 2
             continue
         extra.append(args[i])
         i += 1
+    opts = icount.split(",")
+    icount = ",".join(opts + [o for o in ("align=off", "sleep=off") if o.split("=")[0] + "=" not in icount])
     if any("${" in x for x in extra):
         die(f"profile args still contain kit variables: {extra}")
     if mmio or regs:
@@ -221,6 +238,8 @@ def main():
             if buf < b + n and b < buf + buf_size:
                 die(f"--mmio-buf {buf:#x} overlaps {r['name']}; pick an unused address")
         dev = [f"buf={buf:#x}", f"buf-size={buf_size:#x}"]
+        if a.grace_us:
+            dev.append(f"grace-us={a.grace_us}")
         if mmio:
             dev += [f"addr={mmio[1]:#x}", f"size={mmio[2]:#x}"]
         if regs:
@@ -230,7 +249,7 @@ def main():
 
     qemu_args = [f"qemu-system-{arch}", "-machine", q["machine"], "-kernel", str(syms.path),
                  "-monitor", "null", "-serial", "null", "-nographic", "-snapshot", "-S",
-                 "-icount", "shift=auto,align=off,sleep=off",
+                 "-icount", icount,
                  "-drive", f"if=none,format=qcow2,file={drive}", *extra]
 
     # TOML basic strings take JSON's escapes, so json.dumps quotes paths safely.

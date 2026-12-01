@@ -4,7 +4,7 @@ Fuzz firmware on SoCs ported with [soc2qemu](https://github.com/oscardagrach/soc
 libafl_qemu in full-system mode. soc2qemu does the port; this project turns a port plus its
 `fuzz/profile.yaml` into a running fuzzer.
 
-Status: milestones 1, 2, the Cortex-M half of 3 and the fuzzer side of 4 (RISC-V) done; the rest is a sketch. Facts about LibAFL below were checked against LibAFL 0.16.1 (and `main`) on 2026-10-18;
+Status: milestones 1, 2, the Cortex-M half of 3 and 4 (RISC-V) done; the rest is a sketch. Facts about LibAFL below were checked against LibAFL 0.16.1 (and `main`) on 2026-10-18;
 everything marked **open** is unverified.
 
 ## Inputs
@@ -80,8 +80,8 @@ features):
    the shell thread's process stack. The port and firmware build are local (not in either
    repo); the steps are in this entry.
 
-4. RISC-V, fuzzer side first (planned 2026-11-30). **Steps a-d done (2026-11-30)**: see the
-   implementation notes below; step e (RP2350) is next. soc2qemu ports RISC-V since 2026-11-30
+4. RISC-V, fuzzer side first (planned 2026-11-30). **Done (2026-12-01)**: steps a-d on
+   2026-11-30, step e (RP2350) on 2026-12-01; see the implementation notes below. soc2qemu ports RISC-V since 2026-11-30
    (`--arch riscv32|riscv64`; first port RP2350/Hazard3 on upstream QEMU 11.1). Checked
    locally: libafl_qemu 0.16.1 has `riscv32`/`riscv64` features (systemmode bindings include
    `RISCVCPU`/`CPURISCVState`; `Regs` has `Pc`, `Sp`, `Ra`, `A0`-`A7`, no CSRs), and the pinned
@@ -179,6 +179,26 @@ features):
   core (16/16 edges),
   signatures `mepc=0x204000a6 mcause 2` (the `unimp`) and `mepc=0x204000a0 mcause 5` (the `lw`
   from 0x70000000), one saved crash each.
+- RP2350 on the libafl base (soc2qemu workspace `rp2350-libafl`): the five `soc/rp2350`
+  commits cherry-picked onto QEMU 10.2. The Hazard3 model carried over with relocation only:
+  `h3_csr.c` and a new `h3_csr.h` in `target/riscv/` (11.1 moved the TCG files to
+  `target/riscv/tcg/`, 10.2 has the same `RISCVCSR` list mechanism in `cpu.h`), `hw/core/*.h`
+  includes back to `hw/*.h`, and no `num_triggers` (10.2 has a fixed 2, Hazard3 has 4). Zephyr
+  reaches the shell prompt with the same unimplemented accesses as the upstream port.
+- Firmware: Zephyr's shell with the PL011 and the polled serial backend
+  (`polling_rx_timeout_handler` every 10 ms calls `pl011_poll_in`). PL011 FR holds both RXFE
+  (bit 4, set when empty) and TXFF, and DR is both RX and TX. So: an `empty=V` role (0 while
+  input remains, V after and before the harness arms the device), and `grace-us`, a grace in
+  virtual time, because `pl011_poll_out` reads FR for every echoed character and used up the
+  two grace reads before the shell ran the command. TX writes to the overlaid DR are dropped,
+  so a replay prints nothing; that doesn't affect fuzzing.
+- `-icount`: `gen.py` used to add `shift=auto` next to the port's own `-icount shift=3`, which
+  RP2350 needs (without it the first MTIMECMP tick comes before Zephyr's IRQ stack exists). It
+  now keeps the port's shift and adds `align=off,sleep=off`.
+- Harness: snapshot at `pl011_poll_in`, `--mmio-regs uart0+0x18:empty=0x10,uart0+0x0:data1
+  --grace-us 30000`, seeds from the nRF52840 shell corpus. 120 s on one core: ~460 exec/s,
+  2201 edges, 1 unique crash, `devmem` reading unmapped memory (`mepc=0x20004ef8`, mcause 5),
+  the same trap as typing `devmem 0xe0000000` at the shell.
 
 ## Next
 
