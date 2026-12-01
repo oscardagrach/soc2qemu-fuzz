@@ -10,6 +10,8 @@ default = ["arm"]
 # Exactly one guest architecture; it selects the QEMU target libafl_qemu builds.
 arm = ["libafl_qemu/arm"]
 aarch64 = ["libafl_qemu/aarch64"]
+riscv32 = ["libafl_qemu/riscv32"]
+riscv64 = ["libafl_qemu/riscv64"]
 
 [profile.release]
 debug = true

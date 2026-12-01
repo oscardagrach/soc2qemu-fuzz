@@ -4,7 +4,7 @@ Fuzz firmware on SoCs ported with [soc2qemu](https://github.com/oscardagrach/soc
 libafl_qemu in full-system mode. soc2qemu does the port; this project turns a port plus its
 `fuzz/profile.yaml` into a running fuzzer.
 
-Status: milestones 1, 2 and the Cortex-M half of 3 done; 4 (RISC-V) planned; the rest is a sketch. Facts about LibAFL below were checked against LibAFL 0.16.1 (and `main`) on 2026-10-18;
+Status: milestones 1, 2, the Cortex-M half of 3 and the fuzzer side of 4 (RISC-V) done; the rest is a sketch. Facts about LibAFL below were checked against LibAFL 0.16.1 (and `main`) on 2026-10-18;
 everything marked **open** is unverified.
 
 ## Inputs
@@ -80,7 +80,8 @@ features):
    the shell thread's process stack. The port and firmware build are local (not in either
    repo); the steps are in this entry.
 
-4. RISC-V, fuzzer side first (planned 2026-11-30). soc2qemu ports RISC-V since 2026-11-30
+4. RISC-V, fuzzer side first (planned 2026-11-30). **Steps a-d done (2026-11-30)**: see the
+   implementation notes below; step e (RP2350) is next. soc2qemu ports RISC-V since 2026-11-30
    (`--arch riscv32|riscv64`; first port RP2350/Hazard3 on upstream QEMU 11.1). Checked
    locally: libafl_qemu 0.16.1 has `riscv32`/`riscv64` features (systemmode bindings include
    `RISCVCPU`/`CPURISCVState`; `Regs` has `Pc`, `Sp`, `Ra`, `A0`-`A7`, no CSRs), and the pinned
@@ -166,6 +167,18 @@ features):
   conventions). Shell input candidates don't come from soc2qemu's profile here, because they
   are only collected from unimplemented-device accesses and UART0 is a real model; the
   registers were picked from the driver's disassembly.
+
+## Implementation notes (milestone 4, RISC-V)
+
+- QEMU 10.2 registers the RISC-V CSRs as a dynamic gdb feature (`org.gnu.gdb.riscv.csr`,
+  names from `csr_ops`) when the CPU has Zicsr, so `soc2qemu_fuzz_reg_index` finds `mepc` and
+  `mcause` by name, like the Cortex-M PSP. No bindings work was needed.
+- The fork's `target/riscv/cpu.c` trips GCC 16 `-Werror=format-truncation`; `tools/cc-compat`
+  and soc2qemu's `QEMU_LIBAFL_CONFIGURE_EXTRA` downgrade it.
+- Self-test (`rv32-buffer`): both bugs in 9 s and 25 s (two 120 s runs) at ~43k exec/s on one
+  core (16/16 edges),
+  signatures `mepc=0x204000a6 mcause 2` (the `unimp`) and `mepc=0x204000a0 mcause 5` (the `lw`
+  from 0x70000000), one saved crash each.
 
 ## Next
 

@@ -4,9 +4,10 @@ Full-system fuzzing for SoCs ported with [soc2qemu](https://github.com/oscardagr
 built on [LibAFL](https://github.com/AFLplusplus/LibAFL)'s libafl_qemu (0.16.1).
 
 **Status: early.** What works: Cortex-M firmware, bare-metal or RTOS (tested on a Zephyr
-shell on a soc2qemu nRF52840 port), fuzz input written to a RAM buffer ("buffer mode") or
-returned by peripheral registers ("MMIO mode"), crash deduplication and triage. Not yet:
-Cortex-A, crash minimization. See [DESIGN.md](DESIGN.md) for the plan.
+shell on a soc2qemu nRF52840 port), RISC-V bare-metal firmware (self-test on `sifive_e`), fuzz
+input written to a RAM buffer ("buffer mode") or returned by peripheral registers ("MMIO
+mode"), crash deduplication and triage. Not yet: a real RISC-V SoC port, Cortex-A, crash
+minimization. See [DESIGN.md](DESIGN.md) for the plan.
 
 ## Requirements
 - A soc2qemu port started on the libafl base (`scripts/new-soc.sh <soc> --base libafl`),
@@ -15,7 +16,7 @@ Cortex-A, crash minimization. See [DESIGN.md](DESIGN.md) for the plan.
 - Linux (libafl_qemu is Linux-only), Rust 1.93.1 or newer, clang/libclang, `uv`, and the
   toolchain soc2qemu needs.
 - A firmware ELF with symbols (or addresses on the command line).
-- For the self-test: `make` and `arm-none-eabi-gcc`.
+- For the self-test: `make`, `arm-none-eabi-gcc`, and clang/lld with the RISC-V target.
 
 ## Use
 ```
@@ -33,12 +34,15 @@ Environment: `CORES` (LibAFL core list, default `1`, e.g. `0-7`) and `BROKER_POR
 
 `gen.py` takes the snapshot point, end point, input buffer and crash handlers from the
 profile's `targets`, from `--start/--end/--input/--crash`, or from conventional symbol names
-(`main`, `fuzz_end`/`BREAKPOINT`, `FUZZ_INPUT`, `fault_handler`/`HardFault_Handler`, and
-Zephyr's `z_arm_hard_fault`/`k_sys_fatal_error_handler`).
+(`main`, `fuzz_end`/`BREAKPOINT`, `FUZZ_INPUT`, `fault_handler`/`HardFault_Handler`/`trap_handler`,
+and Zephyr's `z_arm_hard_fault`/`z_riscv_fatal_error`/`k_sys_fatal_error_handler`). The
+architecture (`arm`, `aarch64`, `riscv32`, `riscv64`) comes from the ELF.
 Crashes are deduplicated while fuzzing: `harnesses/<name>/crashes/` gets the first input for
 each crash signature. On Cortex-M the signature is the faulting PC from the exception frame
 plus the fault status register (CFSR), including faults in RTOS threads (frame on the process
-stack); elsewhere it's the PC where execution stopped.
+stack). On RISC-V it is `mepc` plus `mcause` (read as CSRs at the crash breakpoint; `mtval` is
+left out so one bug reached through different addresses stays one signature). Elsewhere it's
+the PC where execution stopped.
 MMIO mode feeds the input through peripheral registers instead of a RAM buffer, and a run ends
 cleanly when the input runs out (no end point needed). `--mmio` takes over a whole peripheral:
 every read returns the next input bytes and writes are ignored; alone, it picks the peripheral
@@ -58,12 +62,14 @@ port is written to that file); `--triage <dir>` groups any directory of crashing
 inputs by signature and copies the smallest of each to `crashes-unique/`.
 
 ## Self-test
-`./selftest.sh [path/to/soc2qemu] [seconds]` fuzzes two targets on soc2qemu's
-`selftest-m3-libafl` port (mps2-an385): `targets/selftest-m3-buffer` in buffer mode and
+`./selftest.sh [path/to/soc2qemu] [seconds]` fuzzes three targets: on soc2qemu's
+`selftest-m3-libafl` port (mps2-an385), `targets/selftest-m3-buffer` in buffer mode and
 `targets/selftest-m3-mmio` in MMIO mode (input through the i2s registers it polls, as `ready`
-and `data1`). It finds
+and `data1`); on `selftest-rv32-libafl` (sifive_e), `targets/selftest-rv32-buffer` in buffer
+mode. It finds
 soc2qemu next to this repo (`../soc2qemu` or `../qemu`) unless you pass a path, and runs each
-mode for 180 s by default (`MODES=mmio` runs one); the first run also clones and builds QEMU.
+mode for 180 s by default (`MODES=mmio` runs one; modes: `buffer mmio rv32-buffer`); the
+first run also clones and builds QEMU.
 Each target has two planted bugs with different fault types; a mode passes when each is saved
 exactly once and `--triage` agrees. Timing varies from run to run, so a short run can miss one
 bug.

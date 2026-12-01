@@ -26,7 +26,7 @@ window goes (default 0xf0000000; it must be unmapped).
 
 Values come from, in order: command line, profile `targets`, conventional symbol names
 (start: main; end: fuzz_end, BREAKPOINT; input: FUZZ_INPUT; crash: fault_handler,
-HardFault_Handler). Symbols resolve through the ELF symbol table; Thumb bit 0 is cleared
+HardFault_Handler, trap_handler, and the Zephyr fatal-error paths). Symbols resolve through the ELF symbol table; Thumb bit 0 is cleared
 for 32-bit Arm functions so breakpoints land on the instruction.
 """
 import argparse
@@ -44,8 +44,11 @@ DEFAULTS = {
     "end": ["fuzz_end", "BREAKPOINT"],
     "input": ["FUZZ_INPUT"],
     # Bare-metal names, then Zephyr (z_arm_hard_fault is the vector entry for every Cortex-M
-    # fault; k_sys_fatal_error_handler catches software fatal errors such as asserts).
-    "crash": ["fault_handler", "HardFault_Handler", "z_arm_hard_fault", "k_sys_fatal_error_handler"],
+    # fault; z_riscv_fatal_error is where RISC-V exceptions end up, while _isr_wrapper is not
+    # usable because it also takes every interrupt; k_sys_fatal_error_handler catches software
+    # fatal errors such as asserts).
+    "crash": ["fault_handler", "HardFault_Handler", "trap_handler", "z_arm_hard_fault",
+              "z_riscv_fatal_error", "k_sys_fatal_error_handler"],
 }
 
 
@@ -59,6 +62,7 @@ class Symbols:
         with open(path, "rb") as f:
             elf = ELFFile(f)
             self.machine = elf["e_machine"]
+            self.elfclass = elf.elfclass
             self.syms = {}
             tab = elf.get_section_by_name(".symtab")
             if tab is None:
@@ -178,8 +182,10 @@ def main():
     if not input_len:
         die("input length unknown: pass --input-len")
 
-    # libafl_qemu feature / QEMU target follows the firmware: AArch64 ELF -> aarch64, else arm.
-    arch = {"EM_AARCH64": "aarch64", "EM_ARM": "arm"}.get(syms.machine) or die(f"unsupported ELF machine {syms.machine}")
+    # libafl_qemu feature / QEMU target follows the firmware: AArch64 ELF -> aarch64, Arm -> arm,
+    # RISC-V -> riscv32/riscv64 by ELF class.
+    arch = {"EM_AARCH64": "aarch64", "EM_ARM": "arm",
+            "EM_RISCV": f"riscv{syms.elfclass}"}.get(syms.machine) or die(f"unsupported ELF machine {syms.machine}")
 
     name = prof["soc"] + "-" + a.elf.stem
     out = (a.out or ROOT / "harnesses" / name).resolve()

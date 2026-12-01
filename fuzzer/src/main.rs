@@ -8,7 +8,7 @@
 //!   (`target.mmio_buf`), which answers firmware reads of one peripheral with it. Running out
 //!   of input ends the run cleanly (SyncExit).
 //! Crashes are deduplicated by signature (see `Signature`): only the first input per
-//! signature is saved.
+//! signature is saved. Cortex-M: stacked PC + CFSR. RISC-V: mepc + mcause.
 //!
 //!     soc2qemu-fuzz <harness.toml>                      fuzz
 //!     soc2qemu-fuzz <harness.toml> --replay <input>     run one input, report how it stopped
@@ -58,6 +58,7 @@ struct Harness {
     soc: String,
     /// soc2qemu spec profile: "m" enables Cortex-M fault signatures.
     #[serde(default)]
+    #[cfg_attr(not(feature = "arm"), allow(dead_code))]
     profile: String,
     qemu_args: Vec<String>,
     target: Target,
@@ -103,19 +104,26 @@ unsafe fn deliver(qemu: Qemu, t: &Target, input: &[u8]) {
 }
 
 /// Cortex-M Configurable Fault Status Register (UFSR:BFSR:MMFSR).
+#[cfg(feature = "arm")]
 const CFSR: GuestAddr = 0xE000_ED28;
 
 unsafe extern "C" {
     /// From qemu/soc2qemu-fuzz-mmio.c (installed into every tree fuzz.sh builds): gdb register
-    /// number of a named register, or -1. libafl_qemu's `Regs` has no Cortex-M PSP.
+    /// number of a named register, or -1. libafl_qemu's `Regs` has neither the Cortex-M PSP nor
+    /// RISC-V CSRs.
     fn soc2qemu_fuzz_reg_index(cpu_index: i32, name: *const core::ffi::c_char) -> i32;
 }
 
-/// gdb register number of Cortex-M PSP on CPU 0, looked up once.
+/// gdb register number of a named register on CPU 0, looked up once per cell.
+fn named_reg(cell: &std::sync::OnceLock<i32>, name: &core::ffi::CStr) -> Option<i32> {
+    let n = *cell.get_or_init(|| unsafe { soc2qemu_fuzz_reg_index(0, name.as_ptr()) });
+    (n >= 0).then_some(n)
+}
+
+#[cfg(feature = "arm")]
 fn psp_reg() -> Option<i32> {
     static PSP: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    let n = *PSP.get_or_init(|| unsafe { soc2qemu_fuzz_reg_index(0, c"psp".as_ptr()) });
-    (n >= 0).then_some(n)
+    named_reg(&PSP, c"psp")
 }
 
 /// Hash of the last crash's signature, read by the dedup observer. Only the fuzzing client's
@@ -128,9 +136,15 @@ enum Signature {
     /// Clean finish at the end breakpoint.
     Ok,
     /// Cortex-M fault: faulting PC from the exception frame on the main stack, plus CFSR.
+    #[cfg_attr(not(feature = "arm"), allow(dead_code))]
     MFault { pc: GuestAddr, cfsr: u32 },
     /// Cortex-M fault taken on the process stack whose frame couldn't be read (no PSP).
+    #[cfg_attr(not(feature = "arm"), allow(dead_code))]
     MFaultPsp { cfsr: u32 },
+    /// RISC-V trap: mepc + mcause. mtval (the address or instruction) is left out so one bug
+    /// reached with different addresses stays one signature.
+    #[cfg_attr(not(any(feature = "riscv32", feature = "riscv64")), allow(dead_code))]
+    Trap { pc: GuestAddr, cause: u64 },
     /// Any other stop (crash breakpoint without fault info, unexpected breakpoint, timeout).
     Stop { kind: &'static str, pc: GuestAddr },
 }
@@ -141,6 +155,7 @@ impl Signature {
             Signature::Ok => "ok".into(),
             Signature::MFault { pc, cfsr } => format!("fault pc={pc:#x} cfsr={cfsr:#010x} ({})", cfsr_names(*cfsr)),
             Signature::MFaultPsp { cfsr } => format!("fault pc=? (process stack) cfsr={cfsr:#010x} ({})", cfsr_names(*cfsr)),
+            Signature::Trap { pc, cause } => format!("trap pc={pc:#x} mcause={cause:#x} ({})", mcause_name(*cause)),
             Signature::Stop { kind, pc } => format!("{kind} pc={pc:#x}"),
         }
     }
@@ -156,10 +171,38 @@ impl Signature {
         match self {
             Signature::MFault { pc, cfsr } => format!("pc{pc:x}-cfsr{cfsr:x}"),
             Signature::MFaultPsp { cfsr } => format!("psp-cfsr{cfsr:x}"),
+            Signature::Trap { pc, cause } => format!("pc{pc:x}-mcause{cause:x}"),
             Signature::Stop { kind, pc } => format!("{kind}-pc{pc:x}"),
             Signature::Ok => "ok".into(),
         }
     }
+}
+
+/// RISC-V privileged spec, mcause exception codes (interrupts have the top bit set).
+fn mcause_name(cause: u64) -> String {
+    let code = cause & 0xffff;
+    // bit 31 on RV32, bit 63 on RV64; exception codes never reach bit 31.
+    if cause & (1 << 31) != 0 || cause >> 63 != 0 {
+        return format!("interrupt {code}");
+    }
+    let name = match code {
+        0 => "instruction address misaligned",
+        1 => "instruction access fault",
+        2 => "illegal instruction",
+        3 => "breakpoint",
+        4 => "load address misaligned",
+        5 => "load access fault",
+        6 => "store address misaligned",
+        7 => "store access fault",
+        8 => "ecall from U",
+        9 => "ecall from S",
+        11 => "ecall from M",
+        12 => "instruction page fault",
+        13 => "load page fault",
+        15 => "store page fault",
+        _ => "other",
+    };
+    name.into()
 }
 
 fn cfsr_names(cfsr: u32) -> String {
@@ -183,6 +226,18 @@ fn classify(qemu: Qemu, h: &Harness, end: GuestAddr, crash_pcs: &[GuestAddr]) ->
     if end != 0 && pc == end {
         return Signature::Ok;
     }
+    #[cfg(any(feature = "riscv32", feature = "riscv64"))]
+    if crash_pcs.contains(&pc) {
+        static MEPC: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+        static MCAUSE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+        let csr = |cell, name| named_reg(cell, name).and_then(|n| cpu.read_reg(n).ok());
+        if let (Some(epc), Some(cause)) = (csr(&MEPC, c"mepc"), csr(&MCAUSE, c"mcause")) {
+            return Signature::Trap { pc: epc as GuestAddr, cause: cause as u64 };
+        }
+    }
+    #[cfg(not(feature = "arm"))]
+    let _ = h;
+    #[cfg(feature = "arm")]
     if h.profile == "m" && crash_pcs.contains(&pc) {
         let mut word = [0u8; 4];
         let cfsr = cpu.read_mem(CFSR, &mut word).map(|_| u32::from_le_bytes(word)).unwrap_or(0);
